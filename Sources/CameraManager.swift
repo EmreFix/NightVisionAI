@@ -58,11 +58,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var enableVisionAI: Bool = true
     @Published var autoExposure: Bool = true
 
-    private var autoIsNightActive: Bool = true
+    private var autoIsNightActive: Bool = false
     private var preferredNightFilter: NVGFilter = .green
     private var preferredNightLens: CameraLens = .wide
 
-    @Published var infinityFocusLocked: Bool = true {
+    @Published var infinityFocusLocked: Bool = false {
         didSet { applyFocusMode() }
     }
 
@@ -125,7 +125,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
     private var lastModeSwitchTime: TimeInterval = 0
-    private var smoothedNormalizedExposure: Double = 0.025
+    private var smoothedNormalizedExposure: Double = 0.006
     private var currentHighlightCompression: Double = 0.65
 
     override init() {
@@ -176,8 +176,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.performanceMode = nextMode
             if nextMode == .night {
                 self.selectedFilter = self.preferredNightFilter
+                self.infinityFocusLocked = true
             } else if nextMode == .turbo60 {
                 self.selectedFilter = .normal
+                self.infinityFocusLocked = false
             }
         }
         applyFrameRate(for: nextMode)
@@ -215,7 +217,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 try device.lockForConfiguration()
                 if self.infinityFocusLocked {
                     if device.isLockingFocusWithCustomLensPositionSupported {
-                        device.setFocusModeLocked(lensPosition: 0.80, completionHandler: nil)
+                        device.setFocusModeLocked(lensPosition: 0.75, completionHandler: nil)
                     } else if device.isFocusModeSupported(.locked) {
                         device.focusMode = .locked
                     }
@@ -456,19 +458,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        // Lens diyafram farkını dengele (0.5x f/2.4 olduğu için 1x f/1.8'e göre ~1.8x daha fazla pozlama ister)
         let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.8 : 1.0
         let normalizedExposure = desiredExposure / lensApertureFactor
         smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
 
-        // OTO modunda kararlı Gündüz (0.5x + NORMAL + 60FPS) <-> Gece (Gece Lensi + Fosfor + GECE) geçişi
         if performanceMode == .auto && now - lastModeSwitchTime >= 1.8 {
-            // 0.008 = ~ISO 240 @ 1/30s (Aydınlık) | 0.025 = ~ISO 750 @ 1/30s (Karanlık)
             if smoothedNormalizedExposure < 0.008 && autoIsNightActive {
                 autoIsNightActive = false
                 lastModeSwitchTime = now
                 DispatchQueue.main.async {
                     self.selectedFilter = .normal
+                    self.infinityFocusLocked = false
                     if self.autoTorchEnabled && self.torchEnabled {
                         self.torchEnabled = false
                     }
@@ -485,6 +485,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let targetNightLens = preferredNightLens
                 DispatchQueue.main.async {
                     self.selectedFilter = nightFilter
+                    self.infinityFocusLocked = true
                 }
                 if selectedLens != targetNightLens {
                     switchLens(to: targetNightLens, userInitiated: false)
@@ -514,7 +515,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
-        // SON ÇARE DİNAMİK FENER (Max %5 ile kilitli, çok kısık ve hassas)
         if autoTorchEnabled && resolvedMode != .turbo60 {
             let isSensorMaxed = (iso >= maxISO * 0.96) && (shutterSpeed >= maxSh * 0.90)
             if !torchEnabled {
@@ -576,7 +576,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         } else {
             let activeDark = max(0.0, min(1.0, (darknessScore - 0.20) / 0.80))
             targetShadow = min(1.0, activeDark * 1.05)
-            targetDenoise = min(0.65, activeDark * 0.65)
+            targetDenoise = min(0.45, activeDark * 0.45)
 
             let boostBase = max(0.0, (activeDark - 0.45) / 0.55)
             let safeBoost = boostBase * (1.0 - highlightRisk * 0.45)
@@ -602,17 +602,16 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    // Birebir optik 1x alanına (%50 x %50) tam oturan, keskin sınırlı hafif yumuşatılmış dikdörtgen maske
     private func getRectMask(for extent: CGRect) -> CIImage {
         if let mask = cachedRectMask, cachedMaskExtent == extent {
             return mask
         }
 
         let innerRect = CGRect(
-            x: extent.width * 0.255,
-            y: extent.height * 0.255,
-            width: extent.width * 0.49,
-            height: extent.height * 0.49
+            x: extent.width * 0.195,
+            y: extent.height * 0.195,
+            width: extent.width * 0.61,
+            height: extent.height * 0.61
         )
         let whiteBox = CIImage(color: .white).cropped(to: innerRect)
         let blackBg = CIImage(color: .black).cropped(to: extent)
@@ -620,7 +619,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let blurred = composed
             .clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 3.5])
             .cropped(to: extent)
 
         cachedRectMask = blurred
@@ -630,23 +629,30 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func compositeFusion(wideImage: CIImage, ultraWideImage: CIImage) -> CIImage {
         let extent = ultraWideImage.extent
-        // 1x, optik olarak 0.5x'in tam %50'sidir -> Birebir ölçekli birleştirme (1x bittiği yerde 0.5x başlar)
-        let scale: CGFloat = 0.50
-        let offset = (1.0 - scale) / 2.0
+        let bgScale: CGFloat = 1.25
+        let bgOffset = (1.0 - bgScale) / 2.0
+
+        let scaledUW = ultraWideImage
+            .transformed(by: CGAffineTransform(scaleX: bgScale, y: bgScale))
+            .transformed(by: CGAffineTransform(translationX: extent.width * bgOffset, y: extent.height * bgOffset))
+            .cropped(to: extent)
+
+        let wideScale: CGFloat = 0.50 * bgScale
+        let wideOffset = (1.0 - wideScale) / 2.0
         let scaledWide = wideImage
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .transformed(by: CGAffineTransform(translationX: extent.width * offset, y: extent.height * offset))
+            .transformed(by: CGAffineTransform(scaleX: wideScale, y: wideScale))
+            .transformed(by: CGAffineTransform(translationX: extent.width * wideOffset, y: extent.height * wideOffset))
 
         guard let blender = blendMaskFilter else {
-            return scaledWide.composited(over: ultraWideImage)
+            return scaledWide.composited(over: scaledUW)
         }
 
         let mask = getRectMask(for: extent)
         blender.setValue(scaledWide, forKey: kCIInputImageKey)
-        blender.setValue(ultraWideImage, forKey: kCIInputBackgroundImageKey)
+        blender.setValue(scaledUW, forKey: kCIInputBackgroundImageKey)
         blender.setValue(mask, forKey: kCIInputMaskImageKey)
 
-        return blender.outputImage?.cropped(to: extent) ?? scaledWide.composited(over: ultraWideImage)
+        return blender.outputImage?.cropped(to: extent) ?? scaledWide.composited(over: scaledUW)
     }
 
     private func runHumanDetection(on enhancedImage: CIImage) {
@@ -701,10 +707,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
         }
 
-        if denoiseStrength > 0.03, let filter = noiseFilter {
+        if denoiseStrength > 0.22, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.09, forKey: "inputNoiseLevel")
-            filter.setValue(0.50, forKey: "inputSharpness")
+            filter.setValue(denoiseStrength * 0.06, forKey: "inputNoiseLevel")
+            filter.setValue(0.65, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
@@ -730,8 +736,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if let filter = sharpenFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.5, forKey: kCIInputRadiusKey)
-            filter.setValue(0.42, forKey: kCIInputIntensityKey)
+            filter.setValue(1.15, forKey: kCIInputRadiusKey)
+            filter.setValue(0.62, forKey: kCIInputIntensityKey)
             if let out = filter.outputImage { image = out }
         }
 
@@ -739,7 +745,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.04 : 1.18, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 1.05 : 1.20, forKey: kCIInputContrastKey)
             filter.setValue(selectedFilter == .normal ? 0.0 : -0.02, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
