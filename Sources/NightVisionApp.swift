@@ -117,8 +117,8 @@ struct ContentView: View {
             if showHUD {
                 VStack(spacing: 0) {
                     // Üst Telemetri & Hızlı Mod Barı
-                    HStack(spacing: 5) {
-                        HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text("ISO \(Int(camera.iso))")
                             Text("1/\(Int(round(1.0 / camera.shutterSpeed)))s")
                             if camera.enableVisionAI {
@@ -126,21 +126,37 @@ struct ContentView: View {
                                     .foregroundColor(camera.detectedHumans.isEmpty ? hudAccent : targetColor)
                             }
                         }
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(hudAccent)
 
                         Spacer()
 
                         HStack(spacing: 4) {
-                            // Gizli Fener Aç/Kapa
-                            Button(action: { camera.torchEnabled.toggle() }) {
-                                Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .frame(width: 26, height: 26)
-                                    .background(camera.torchEnabled ? Color.yellow : Color.black.opacity(0.55))
-                                    .foregroundColor(camera.torchEnabled ? .black : hudAccent)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hudAccent.opacity(0.45), lineWidth: 1))
-                                    .cornerRadius(6)
+                            // Kademeli Gizli Fener (Kapalı -> %1 -> %5 -> %20)
+                            Button(action: { camera.cycleTorch() }) {
+                                HStack(spacing: 2) {
+                                    Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    if camera.torchEnabled {
+                                        Text("\(Int(round(camera.torchLevel * 100)))%")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    }
+                                }
+                                .padding(.horizontal, 5)
+                                .frame(height: 26)
+                                .background(camera.torchEnabled ? Color.yellow : Color.black.opacity(0.55))
+                                .foregroundColor(camera.torchEnabled ? .black : hudAccent)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hudAccent.opacity(0.45), lineWidth: 1))
+                                .cornerRadius(6)
+                            }
+
+                            // Odak Kilidi (∞ = Sonsuz Kilitli, AF = Otomatik)
+                            HudToggleButton(
+                                label: camera.infinityFocusLocked ? "∞" : "AF",
+                                isActive: camera.infinityFocusLocked,
+                                accent: hudAccent
+                            ) {
+                                camera.infinityFocusLocked.toggle()
                             }
 
                             HudToggleButton(
@@ -158,19 +174,9 @@ struct ContentView: View {
                             HudToggleButton(label: "AI", isActive: camera.enableVisionAI, accent: hudAccent) {
                                 camera.enableVisionAI.toggle()
                             }
-
-                            Button(action: { showReticle.toggle() }) {
-                                Image(systemName: "scope")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .frame(width: 26, height: 26)
-                                    .background(showReticle ? hudAccent : Color.black.opacity(0.55))
-                                    .foregroundColor(showReticle ? .black : hudAccent)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(hudAccent.opacity(0.45), lineWidth: 1))
-                                    .cornerRadius(6)
-                            }
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 8)
                     .background(Color.black.opacity(0.60))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(hudAccent.opacity(0.3), lineWidth: 1))
@@ -183,7 +189,6 @@ struct ContentView: View {
                     // Açılır/Kapanır Manuel Ayar Paneli
                     if showSettings {
                         VStack(spacing: 7) {
-                            // Gizli Fener Gücü (%1'den başlar)
                             SliderRow(
                                 title: "FENER",
                                 valueText: camera.torchEnabled ? "%\(Int(round(camera.torchLevel * 100)))" : "KAPALI",
@@ -249,7 +254,7 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Lens Seçici (0.5x / 1x / 2x)
+                    // Lens Seçici (0.5x / 1x / 2x) + Nişangah
                     HStack(spacing: 8) {
                         ForEach(CameraLens.allCases, id: \.self) { lens in
                             Button(action: { camera.switchLens(to: lens) }) {
@@ -261,6 +266,16 @@ struct ContentView: View {
                                     .overlay(Capsule().stroke(hudAccent.opacity(0.5), lineWidth: 1))
                                     .clipShape(Capsule())
                             }
+                        }
+
+                        Button(action: { showReticle.toggle() }) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 12, weight: .bold))
+                                .frame(width: 34, height: 30)
+                                .background(showReticle ? hudAccent : Color.black.opacity(0.65))
+                                .foregroundColor(showReticle ? .black : hudAccent)
+                                .overlay(Capsule().stroke(hudAccent.opacity(0.5), lineWidth: 1))
+                                .clipShape(Capsule())
                         }
                     }
                     .padding(.bottom, 10)
