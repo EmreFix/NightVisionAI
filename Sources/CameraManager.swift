@@ -51,6 +51,8 @@ private enum PrefKeys {
 class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var currentFrame: CGImage?
     @Published var detectedHumans: [CGRect] = []
+    @Published var detectedBodyPoints: [CGPoint] = []
+    @Published var gestureFeedback: String? = nil
     @Published var minISO: Float = 45
     @Published var maxISO: Float = 2000
 
@@ -165,9 +167,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private let maskLock = NSLock()
     private var latestPersonMask: CIImage?
+    private var previousPersonMask: CIImage?
 
     private var isProcessingVision = false
     private var lastVisionTime: TimeInterval = 0
+    private var lastGestureTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
     private var smoothedLuma: Double = 0.20
     private var lastTorchToggleTime: TimeInterval = 0
@@ -268,6 +272,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         defaults.set(shutterSpeed, forKey: PrefKeys.shutter)
     }
 
+    private func showGestureBanner(_ text: String) {
+        DispatchQueue.main.async {
+            self.gestureFeedback = text
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                if self.gestureFeedback == text {
+                    self.gestureFeedback = nil
+                }
+            }
+        }
+    }
+
     private func checkPermissionsAndSetup() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -290,6 +305,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.preferredNightFilter = filter
             }
         }
+    }
+
+    func cycleFilter() {
+        let all = NVGFilter.allCases
+        let nextIndex = ((all.firstIndex(of: selectedFilter) ?? 0) + 1) % all.count
+        let nextFilter = all[nextIndex]
+        selectFilter(nextFilter)
+        showGestureBanner("FİLTRE: \(nextFilter.rawValue)")
     }
 
     func switchLens(to lens: CameraLens, userInitiated: Bool = true) {
@@ -790,19 +813,24 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return blender.outputImage?.cropped(to: extent) ?? scaledWide.composited(over: scaledUW)
     }
 
+    // Seçenek A (İskelet + Yumuşatılmış Silüet) + Seçenek B (El Hareketi Kontrolü)
     private func runHumanDetection(on enhancedImage: CIImage) {
         guard enableVisionAI else {
             maskLock.lock()
             latestPersonMask = nil
+            previousPersonMask = nil
             maskLock.unlock()
-            if !detectedHumans.isEmpty {
-                DispatchQueue.main.async { self.detectedHumans = [] }
+            if !detectedHumans.isEmpty || !detectedBodyPoints.isEmpty {
+                DispatchQueue.main.async {
+                    self.detectedHumans = []
+                    self.detectedBodyPoints = []
+                }
             }
             return
         }
 
         let now = CACurrentMediaTime()
-        let visionInterval = (effectiveMode() == .eco) ? 0.35 : 0.15
+        let visionInterval = (effectiveMode() == .eco) ? 0.35 : 0.16
         guard !isProcessingVision, now - lastVisionTime >= visionInterval else { return }
 
         isProcessingVision = true
@@ -811,10 +839,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         visionQueue.async {
             defer { self.isProcessingVision = false }
 
-            let rectRequest = VNDetectHumanRectanglesRequest()
-            rectRequest.upperBodyOnly = true
+            let bodyPoseRequest = VNDetectHumanBodyPoseRequest()
+            let handPoseRequest = VNDetectHumanHandPoseRequest()
+            handPoseRequest.maximumHandCount = 1
 
-            var requests: [VNRequest] = [rectRequest]
+            var requests: [VNRequest] = [bodyPoseRequest, handPoseRequest]
             var segRequest: VNGeneratePersonSegmentationRequest?
 
             if #available(iOS 15.0, *) {
@@ -828,8 +857,51 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let handler = VNImageRequestHandler(ciImage: enhancedImage, orientation: .up, options: [:])
             do {
                 try handler.perform(requests)
-                let boxes = (rectRequest.results ?? []).map { $0.boundingBox }
 
+                // 1. İskelet Takibi: Kafa/Boyun noktalarını çıkar (Yarım görünse bile yakalar)
+                var points: [CGPoint] = []
+                var boxes: [CGRect] = []
+                for obs in (bodyPoseRequest.results ?? []) {
+                    if let neck = try? obs.recognizedPoint(.neck), neck.confidence > 0.35 {
+                        points.append(neck.location)
+                        boxes.append(CGRect(x: neck.location.x - 0.1, y: neck.location.y - 0.1, width: 0.2, height: 0.2))
+                    } else if let nose = try? obs.recognizedPoint(.nose), nose.confidence > 0.35 {
+                        points.append(nose.location)
+                        boxes.append(CGRect(x: nose.location.x - 0.1, y: nose.location.y - 0.1, width: 0.2, height: 0.2))
+                    }
+                }
+
+                // 2. El Hareketi Algılama (1.2 saniye bekleme süreli)
+                if let hand = handPoseRequest.results?.first, (now - self.lastGestureTime) >= 1.2 {
+                    if let thumbTip = try? hand.recognizedPoint(.thumbTip), thumbTip.confidence > 0.6 {
+                        if let indexTip = try? hand.recognizedPoint(.indexTip), indexTip.confidence > 0.6 {
+                            let distIndex = hypot(thumbTip.location.x - indexTip.location.x, thumbTip.location.y - indexTip.location.y)
+                            if distIndex < 0.055 {
+                                self.lastGestureTime = now
+                                DispatchQueue.main.async {
+                                    self.autoTorchEnabled = false
+                                    self.torchEnabled.toggle()
+                                    if self.torchEnabled && self.torchLevel < 0.05 {
+                                        self.torchLevel = 0.10
+                                    }
+                                    self.showGestureBanner(self.torchEnabled ? "EL: FENER AÇIK" : "EL: FENER KAPALI")
+                                }
+                            }
+                        }
+                        if (now - self.lastGestureTime) >= 1.2,
+                           let middleTip = try? hand.recognizedPoint(.middleTip), middleTip.confidence > 0.6 {
+                            let distMiddle = hypot(thumbTip.location.x - middleTip.location.x, thumbTip.location.y - middleTip.location.y)
+                            if distMiddle < 0.055 {
+                                self.lastGestureTime = now
+                                DispatchQueue.main.async {
+                                    self.cycleFilter()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Silüet Maskesi + Temporal Smoothing (Titreme Önleyici Yumuşatma)
                 var newMask: CIImage? = nil
                 if #available(iOS 15.0, *),
                    let pixelBuffer = segRequest?.results?.first?.pixelBuffer {
@@ -837,17 +909,30 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 }
 
                 self.maskLock.lock()
-                self.latestPersonMask = newMask
+                if let current = newMask, let prev = self.previousPersonMask, current.extent == prev.extent {
+                    let blended = prev.applyingFilter("CIDissolveTransition", parameters: [
+                        kCIInputTargetImageKey: current,
+                        kCIInputTimeKey: 0.55
+                    ])
+                    self.latestPersonMask = blended
+                    self.previousPersonMask = blended
+                } else {
+                    self.latestPersonMask = newMask
+                    self.previousPersonMask = newMask
+                }
                 self.maskLock.unlock()
 
                 DispatchQueue.main.async {
+                    self.detectedBodyPoints = points
                     self.detectedHumans = boxes
                 }
             } catch {
                 self.maskLock.lock()
                 self.latestPersonMask = nil
+                self.previousPersonMask = nil
                 self.maskLock.unlock()
                 DispatchQueue.main.async {
+                    self.detectedBodyPoints = []
                     self.detectedHumans = []
                 }
             }
