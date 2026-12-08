@@ -36,7 +36,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var captureDevice: AVCaptureDevice?
-    private var previousImage: CIImage?
+    private var lastRenderedCGImage: CGImage?
     private var isProcessingVision = false
 
     override init() {
@@ -155,24 +155,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // 1. Arka planda Apple Vision İnsan Tespiti (Gecikme yaratmaz)
+        // 1. Arka planda Apple Vision İnsan Tespiti
         runHumanDetection(on: pixelBuffer)
 
         var image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent
 
-        // 2. Zamansal Denoise (Kare Birleştirme ile kumlanma azaltma)
-        if denoiseStrength > 0.05, let prev = previousImage,
-           let dissolve = CIFilter(name: "CIDissolveTransition") {
-            dissolve.setValue(image, forKey: kCIInputImageKey)
-            dissolve.setValue(prev, forKey: kCIInputTargetImageKey)
-            dissolve.setValue(denoiseStrength, forKey: kCIInputTimeKey)
-            if let blended = dissolve.outputImage {
-                image = blended
-            }
-        }
-        previousImage = image
-
-        // 3. Akıllı Gölge Açma (Parlak ışıkları patlatmadan karanlığı aydınlatır)
+        // 2. Akıllı Gölge Açma
         if shadowLift > 0.05, let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust") {
             shadowFilter.setValue(image, forKey: kCIInputImageKey)
             shadowFilter.setValue(shadowLift, forKey: "inputShadowAmount")
@@ -180,21 +169,21 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = shadowFilter.outputImage { image = out }
         }
 
-        // 4. Ekstra Dijital Işık Artırma (EV Boost)
+        // 3. Ekstra Dijital Işık Artırma (EV Boost)
         if digitalBoost > 0.05, let exposureFilter = CIFilter(name: "CIExposureAdjust") {
             exposureFilter.setValue(image, forKey: kCIInputImageKey)
             exposureFilter.setValue(digitalBoost, forKey: kCIInputEVKey)
             if let out = exposureFilter.outputImage { image = out }
         }
 
-        // 5. Kontrast Artırma
+        // 4. Kontrast Artırma
         if let contrastFilter = CIFilter(name: "CIColorControls") {
             contrastFilter.setValue(image, forKey: kCIInputImageKey)
             contrastFilter.setValue(1.15, forKey: kCIInputContrastKey)
             if let out = contrastFilter.outputImage { image = out }
         }
 
-        // 6. Gece Görüş Renk Filtresi
+        // 5. Gece Görüş Renk Filtresi
         if selectedFilter != .normal, let monoFilter = CIFilter(name: "CIColorMonochrome") {
             let color: CIColor
             switch selectedFilter {
@@ -213,7 +202,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = monoFilter.outputImage { image = out }
         }
 
-        if let cgImage = ciContext.createCGImage(image, from: image.extent) {
+        // 6. Zamansal Denoise (Bellek havuzunu kilitlemeden kare harmanlama)
+        if denoiseStrength > 0.05, let prevCG = lastRenderedCGImage,
+           let dissolve = CIFilter(name: "CIDissolveTransition") {
+            let prevCI = CIImage(cgImage: prevCG)
+            dissolve.setValue(image, forKey: kCIInputImageKey)
+            dissolve.setValue(prevCI, forKey: kCIInputTargetImageKey)
+            dissolve.setValue(denoiseStrength, forKey: kCIInputTimeKey)
+            if let blended = dissolve.outputImage {
+                image = blended
+            }
+        }
+
+        if let cgImage = ciContext.createCGImage(image, from: extent) {
+            lastRenderedCGImage = cgImage
             DispatchQueue.main.async {
                 self.currentFrame = cgImage
             }
