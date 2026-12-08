@@ -877,4 +877,122 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             .cropped(to: extent)
 
         let outlineMask = dilated
-            .applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackground
+            .applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: scaledMask])
+            .cropped(to: extent)
+
+        let outlineColor: CIColor
+        let fillColor: CIColor
+        switch selectedFilter {
+        case .green, .whitePhosphor, .normal:
+            outlineColor = CIColor(red: 1.0, green: 0.45, blue: 0.05, alpha: 1.0)
+            fillColor = CIColor(red: 1.0, green: 0.65, blue: 0.10, alpha: 0.28)
+        case .red:
+            outlineColor = CIColor(red: 0.10, green: 0.95, blue: 1.0, alpha: 1.0)
+            fillColor = CIColor(red: 0.15, green: 0.85, blue: 1.0, alpha: 0.25)
+        }
+
+        let thermalFill = CIImage(color: fillColor).cropped(to: extent)
+        let tintedPerson = thermalFill.composited(over: baseImage)
+        var result = tintedPerson.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: baseImage,
+            kCIInputMaskImageKey: scaledMask
+        ]).cropped(to: extent)
+
+        let ribbonImage = CIImage(color: outlineColor).cropped(to: extent)
+        result = ribbonImage.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: result,
+            kCIInputMaskImageKey: outlineMask
+        ]).cropped(to: extent)
+
+        return result
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        if output == ultraWideOutput {
+            latestUltraWideImage = CIImage(cvPixelBuffer: pixelBuffer)
+            return
+        }
+
+        var image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent
+
+        runSmartSceneAnalysis(on: image)
+
+        if selectedLens == .fusion, let uwImage = latestUltraWideImage {
+            image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
+        }
+
+        if denoiseStrength > 0.05, let filter = noiseFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(denoiseStrength * 0.10, forKey: "inputNoiseLevel")
+            filter.setValue(0.45, forKey: "inputSharpness")
+            if let out = filter.outputImage { image = out }
+        }
+
+        if shadowLift > 0.25, let filter = gammaFilter {
+            let gammaPower = max(0.58, 1.0 - ((shadowLift - 0.25) * 0.50))
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(gammaPower, forKey: "inputPower")
+            if let out = filter.outputImage { image = out }
+        }
+
+        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.70, let filter = shadowFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(shadowLift, forKey: "inputShadowAmount")
+            filter.setValue(currentHighlightCompression, forKey: "inputHighlightAmount")
+            if let out = filter.outputImage { image = out }
+        }
+
+        if digitalBoost > 0.02, let filter = exposureFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(digitalBoost * 0.75, forKey: kCIInputEVKey)
+            if let out = filter.outputImage { image = out }
+        }
+
+        if let filter = sharpenFilter {
+            let adaptiveSharpness = max(0.18, 0.55 - (denoiseStrength * 0.50))
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(1.2, forKey: kCIInputRadiusKey)
+            filter.setValue(adaptiveSharpness, forKey: kCIInputIntensityKey)
+            if let out = filter.outputImage { image = out }
+        }
+
+        runHumanDetection(on: image)
+
+        if let filter = contrastFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(selectedFilter == .normal ? 1.05 : 1.22, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 0.0 : -0.04, forKey: kCIInputBrightnessKey)
+            if let out = filter.outputImage { image = out }
+        }
+
+        if selectedFilter != .normal, let filter = monoFilter {
+            let color: CIColor
+            switch selectedFilter {
+            case .green:
+                color = CIColor(red: 0.10, green: 1.0, blue: 0.22)
+            case .whitePhosphor:
+                color = CIColor(red: 0.65, green: 0.92, blue: 1.0)
+            case .red:
+                color = CIColor(red: 1.0, green: 0.06, blue: 0.06)
+            case .normal:
+                color = CIColor.white
+            }
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(color, forKey: kCIInputColorKey)
+            filter.setValue(1.0, forKey: kCIInputIntensityKey)
+            if let out = filter.outputImage { image = out }
+        }
+
+        // Algılanan insanın etrafına parlak şerit ve termal vurgu ekle
+        image = applyPersonOutlineOverlay(to: image, extent: extent)
+
+        if let cgImage = ciContext.createCGImage(image, from: extent) {
+            DispatchQueue.main.async {
+                self.currentFrame = cgImage
+            }
+        }
+    }
+}
