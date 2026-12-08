@@ -69,14 +69,17 @@ struct ContentView: View {
                             let xOffset = (geo.size.width - renderedW) / 2.0
                             let yOffset = (geo.size.height - renderedH) / 2.0
 
-                            ForEach(Array(camera.detectedBodyPoints.enumerated()), id: \.offset) { _, pt in
-                                Circle()
-                                    .stroke(targetColor, lineWidth: 2)
-                                    .frame(width: 18, height: 18)
-                                    .position(
-                                        x: xOffset + pt.x * renderedW,
-                                        y: yOffset + (1.0 - pt.y) * renderedH
-                                    )
+                            ForEach(Array(camera.detectedHumans.enumerated()), id: \.offset) { _, box in
+                                let rect = CGRect(
+                                    x: xOffset + box.origin.x * renderedW,
+                                    y: yOffset + (1.0 - box.origin.y - box.height) * renderedH,
+                                    width: box.width * renderedW,
+                                    height: box.height * renderedH
+                                )
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(targetColor, lineWidth: 1.8)
+                                    .frame(width: rect.width, height: rect.height)
+                                    .position(x: rect.midX, y: rect.midY)
                             }
                         }
                     } else {
@@ -173,17 +176,6 @@ struct ContentView: View {
                     .cornerRadius(12)
                     .padding(.horizontal, 10)
                     .padding(.top, 52)
-
-                    if let feedback = camera.gestureFeedback {
-                        Text(feedback)
-                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(hudAccent)
-                            .foregroundColor(.black)
-                            .cornerRadius(8)
-                            .padding(.top, 8)
-                    }
 
                     Spacer()
 
