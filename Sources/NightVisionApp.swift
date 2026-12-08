@@ -233,7 +233,7 @@ struct ContentView: View {
                                 title: "BOOST",
                                 valueText: String(format: "+%.1f", camera.digitalBoost),
                                 value: $camera.digitalBoost,
-                                range: 0.0...2.5,
+                                range: 0.0...3.5,
                                 accent: hudAccent
                             )
 
@@ -254,13 +254,13 @@ struct ContentView: View {
                                         .cornerRadius(4)
                                 }
 
-                                Slider(value: $camera.stealthDim, in: 0.0...0.85)
+                                Slider(value: $camera.stealthDim, in: 0.0...1.0)
                                     .accentColor(hudAccent)
 
-                                Text("%\(Int(camera.stealthDim * 100))")
+                                Text("%\(Int(round(camera.stealthDim * 100)))")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(hudAccent)
-                                    .frame(width: 38, alignment: .trailing)
+                                    .frame(width: 40, alignment: .trailing)
                             }
                         }
                         .padding(12)
