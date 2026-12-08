@@ -36,15 +36,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var minISO: Float = 50
     @Published var maxISO: Float = 2000
 
-    @Published var iso: Float = 800 {
+    @Published var iso: Float = 400 {
         didSet { updateExposure() }
     }
-    @Published var shutterSpeed: Double = 1.0 / 30.0 {
+    @Published var shutterSpeed: Double = 1.0 / 60.0 {
         didSet { updateExposure() }
     }
-    @Published var shadowLift: Double = 0.65
-    @Published var digitalBoost: Float = 0.5
-    @Published var denoiseStrength: Double = 0.40
+    @Published var shadowLift: Double = 0.25
+    @Published var digitalBoost: Float = 0.0
+    @Published var denoiseStrength: Double = 0.25
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
     @Published var performanceMode: PerformanceMode = .turbo60
@@ -57,7 +57,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let frameQueue = DispatchQueue(label: "nvg.camera.frames", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "nvg.camera.vision", qos: .utility)
 
-    // Metal GPU destekli ve ara bellek şişirmeyen optimize CIContext
     private let ciContext: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: [
@@ -68,7 +67,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     }()
 
-    // CPU yükünü düşürmek için tek seferde oluşturulan filtreler
     private let noiseFilter = CIFilter(name: "CINoiseReduction")
     private let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust")
     private let exposureFilter = CIFilter(name: "CIExposureAdjust")
@@ -123,7 +121,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let targetFPS: Double = (mode == .turbo60) ? 60.0 : 24.0
             do {
                 try device.lockForConfiguration()
-                // 720p ve hedef FPS'yi destekleyen en verimli formatı seç
                 let bestFormat = device.formats.first { format in
                     let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
                     let supportsFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
@@ -137,6 +134,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let duration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
                 device.activeVideoMinFrameDuration = duration
                 device.activeVideoMaxFrameDuration = duration
+
+                // Merkezdeki nişangaha kalıcı odaklama
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isAutoFocusRangeRestrictionSupported {
+                    device.autoFocusRangeRestriction = .none
+                }
+
                 device.unlockForConfiguration()
 
                 let formatMinISO = device.activeFormat.minISO
@@ -148,7 +157,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 }
                 self.updateExposure()
             } catch {
-                print("FPS ayarlama hatası: \(error.localizedDescription)")
+                print("FPS/Fokus ayarlama hatası: \(error.localizedDescription)")
             }
         }
     }
@@ -227,14 +236,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         lastAutoSyncTime = now
 
         guard let avgFilter = areaAvgFilter else { return }
-        let extentVector = CIVector(
-            x: rawImage.extent.origin.x,
-            y: rawImage.extent.origin.y,
-            z: rawImage.extent.size.width,
-            w: rawImage.extent.size.height
+
+        // Sadece merkezdeki nişangah bölgesini (%30 x %30) ölç
+        let w = rawImage.extent.width
+        let h = rawImage.extent.height
+        let centerRect = CGRect(
+            x: rawImage.extent.origin.x + w * 0.35,
+            y: rawImage.extent.origin.y + h * 0.35,
+            width: w * 0.30,
+            height: h * 0.30
         )
+
         avgFilter.setValue(rawImage, forKey: kCIInputImageKey)
-        avgFilter.setValue(extentVector, forKey: kCIInputExtentKey)
+        avgFilter.setValue(CIVector(cgRect: centerRect), forKey: kCIInputExtentKey)
         guard let outputImage = avgFilter.outputImage else { return }
 
         var bitmap = [UInt8](repeating: 0, count: 4)
@@ -249,13 +263,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
 
-        if luma >= 0.30 && luma <= 0.52 {
+        // Parlamayı önleyen dengeli hedef aralığı (0.18 - 0.32)
+        if luma >= 0.18 && luma <= 0.32 {
             return
         }
 
-        let targetLuma = 0.40
+        let targetLuma = 0.24
         let safeLuma = max(luma, 0.02)
-        let factor = min(4.0, max(0.25, targetLuma / safeLuma))
+        let factor = min(3.5, max(0.25, targetLuma / safeLuma))
 
         let minSh = 1.0 / 4000.0
         let maxSh = (performanceMode == .turbo60) ? (1.0 / 30.0) : (1.0 / 24.0)
@@ -278,23 +293,27 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             nextShutter = min(maxSh, newExposure / Double(maxISO))
         }
 
+        // Yapay destekler sadece donanım sınırına yaklaşıldığında ve parlama yapmayacak dozda açılır
         let isoRatio = Double((nextISO - minISO) / max(1.0, maxISO - minISO))
         let nextShadow: Double
         let nextBoost: Float
         let nextDenoise: Double
 
-        if isoRatio < 0.25 {
+        if isoRatio < 0.35 {
+            // Normal / Aydınlık: tüm yapay destekler kapalı
             nextShadow = 0.0
             nextBoost = 0.0
             nextDenoise = 0.0
-        } else if isoRatio < 0.85 {
-            nextShadow = isoRatio * 0.65
-            nextBoost = Float(isoRatio * 0.45)
-            nextDenoise = isoRatio * 0.45
+        } else if isoRatio < 0.90 {
+            // Loş ortam: sadece hafif gölge açma, boost kapalı (parlama yapmaz)
+            nextShadow = (isoRatio - 0.35) * 0.55
+            nextBoost = 0.0
+            nextDenoise = isoRatio * 0.35
         } else {
-            nextShadow = 0.95
-            nextBoost = luma < 0.20 ? 1.5 : 0.8
-            nextDenoise = 0.60
+            // Çok karanlık ortam: donanım tavan yaptığında devreye girer
+            nextShadow = 0.55
+            nextBoost = luma < 0.10 ? 0.6 : 0.2
+            nextDenoise = 0.50
         }
 
         DispatchQueue.main.async {
@@ -314,7 +333,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             return
         }
 
-        // Pil ve ısınma koruması: AI taramasını saniyede 4-5 kez (EKO'da 2 kez) ile sınırla
         let now = CACurrentMediaTime()
         let visionInterval = (performanceMode == .eco) ? 0.45 : 0.22
         guard !isProcessingVision, now - lastVisionTime >= visionInterval else { return }
@@ -359,10 +377,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
+        // Parlak noktaları (ışıkları) bastırıp sadece gölgeleri açar
         if shadowLift > 0.05, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
-            filter.setValue(0.85, forKey: "inputHighlightAmount")
+            filter.setValue(0.70, forKey: "inputHighlightAmount")
             if let out = filter.outputImage { image = out }
         }
 
@@ -374,7 +393,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.15, forKey: kCIInputContrastKey)
+            filter.setValue(1.10, forKey: kCIInputContrastKey)
             if let out = filter.outputImage { image = out }
         }
 
