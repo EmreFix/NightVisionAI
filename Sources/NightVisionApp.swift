@@ -18,11 +18,25 @@ struct ContentView: View {
     @State private var showReticle = false
     @State private var stealthDim: Double = 0.0
 
+    // Seçili filtreye göre zıt ve en belirgin hedef rengi
+    private var targetColor: Color {
+        switch camera.selectedFilter {
+        case .green:
+            return .red
+        case .whitePhosphor:
+            return .orange
+        case .red:
+            return .cyan
+        case .normal:
+            return .green
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Canlı Kamera Görüntüsü + AI Hedef Kutuları
+            // Canlı Kamera Görüntüsü + Tam Ölçekli AI Hedef Kutuları
             GeometryReader { geo in
                 ZStack {
                     if let frame = camera.currentFrame {
@@ -31,34 +45,42 @@ struct ContentView: View {
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
+
+                        if camera.enableVisionAI {
+                            let imgW = CGFloat(frame.width)
+                            let imgH = CGFloat(frame.height)
+                            let scale = max(geo.size.width / imgW, geo.size.height / imgH)
+                            let renderedW = imgW * scale
+                            let renderedH = imgH * scale
+                            let xOffset = (geo.size.width - renderedW) / 2.0
+                            let yOffset = (geo.size.height - renderedH) / 2.0
+
+                            ForEach(Array(camera.detectedHumans.enumerated()), id: \.offset) { _, box in
+                                let rect = CGRect(
+                                    x: xOffset + box.origin.x * renderedW,
+                                    y: yOffset + (1.0 - box.origin.y - box.height) * renderedH,
+                                    width: box.width * renderedW,
+                                    height: box.height * renderedH
+                                )
+                                ZStack(alignment: .topLeading) {
+                                    Rectangle()
+                                        .stroke(targetColor, lineWidth: 2.5)
+                                    Text("HEDEF")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(targetColor)
+                                        .foregroundColor(.black)
+                                }
+                                .frame(width: rect.width, height: rect.height)
+                                .position(x: rect.midX, y: rect.midY)
+                            }
+                        }
                     } else {
                         Text("Kamera başlatılıyor...")
                             .foregroundColor(.green)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: geo.size.width, height: geo.size.height)
-                    }
-
-                    // Apple Vision İnsan Tespiti Kutuları
-                    if camera.enableVisionAI {
-                        ForEach(Array(camera.detectedHumans.enumerated()), id: \.offset) { _, box in
-                            let rect = CGRect(
-                                x: box.origin.x * geo.size.width,
-                                y: (1.0 - box.origin.y - box.height) * geo.size.height,
-                                width: box.width * geo.size.width,
-                                height: box.height * geo.size.height
-                            )
-                            ZStack(alignment: .topLeading) {
-                                Rectangle()
-                                    .stroke(Color.green, lineWidth: 2)
-                                Text("HEDEF")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 4)
-                                    .background(Color.green)
-                                    .foregroundColor(.black)
-                            }
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                        }
                     }
                 }
             }
@@ -68,13 +90,13 @@ struct ContentView: View {
             if showReticle {
                 ZStack {
                     Circle()
-                        .stroke(Color.green.opacity(0.45), lineWidth: 1)
+                        .stroke(targetColor.opacity(0.55), lineWidth: 1)
                         .frame(width: 90, height: 90)
                     Rectangle()
-                        .fill(Color.green.opacity(0.6))
+                        .fill(targetColor.opacity(0.75))
                         .frame(width: 24, height: 1)
                     Rectangle()
-                        .fill(Color.green.opacity(0.6))
+                        .fill(targetColor.opacity(0.75))
                         .frame(width: 1, height: 24)
                 }
                 .allowsHitTesting(false)
@@ -86,27 +108,37 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
-            // Kontrol Arayüzü (Ekrana dokununca gizlenir/açılır)
+            // Kontrol Arayüzü
             if showHUD {
                 VStack {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         ForEach(NVGFilter.allCases, id: \.self) { filter in
                             Button(action: { camera.selectedFilter = filter }) {
                                 Text(filter.rawValue)
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .padding(.vertical, 6)
-                                    .padding(.horizontal, 8)
+                                    .padding(.horizontal, 7)
                                     .background(camera.selectedFilter == filter ? Color.green.opacity(0.85) : Color.black.opacity(0.65))
                                     .foregroundColor(camera.selectedFilter == filter ? .black : .green)
                                     .cornerRadius(6)
                             }
                         }
 
+                        Button(action: { camera.autoSync.toggle() }) {
+                            Text("OTO")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 7)
+                                .background(camera.autoSync ? Color.green.opacity(0.85) : Color.black.opacity(0.65))
+                                .foregroundColor(camera.autoSync ? .black : .green)
+                                .cornerRadius(6)
+                        }
+
                         Button(action: { camera.enableVisionAI.toggle() }) {
                             Text("AI")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .padding(.vertical, 6)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 7)
                                 .background(camera.enableVisionAI ? Color.green.opacity(0.85) : Color.black.opacity(0.65))
                                 .foregroundColor(camera.enableVisionAI ? .black : .green)
                                 .cornerRadius(6)
@@ -114,7 +146,7 @@ struct ContentView: View {
 
                         Button(action: { showReticle.toggle() }) {
                             Image(systemName: "scope")
-                                .font(.system(size: 13, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                                 .padding(6)
                                 .background(showReticle ? Color.green.opacity(0.85) : Color.black.opacity(0.65))
                                 .foregroundColor(showReticle ? .black : .green)
@@ -151,7 +183,7 @@ struct ContentView: View {
                             title: "DENOISE",
                             valueText: "%\(Int(camera.denoiseStrength * 100))",
                             value: $camera.denoiseStrength,
-                            range: 0.0...0.65
+                            range: 0.0...1.0
                         )
 
                         SliderRow(
