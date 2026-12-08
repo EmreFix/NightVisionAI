@@ -49,7 +49,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var digitalBoost: Float = 0.0
     @Published var denoiseStrength: Double = 0.0
 
-    // Varsayılan başlangıç: Yeşil Fosfor, Gece Modu, 1x Lens, Otomatik Fener Açık
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
     @Published var performanceMode: PerformanceMode = .night
@@ -63,7 +62,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         didSet { applyFocusMode() }
     }
 
-    // Son çare dinamik fener (varsayılan açık, sadece zifiri karanlıkta devreye girer)
     @Published var autoTorchEnabled: Bool = true {
         didSet {
             if !autoTorchEnabled {
@@ -80,7 +78,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    // Çift kamera (0.5+1x Füzyon) destekli oturum
     private let session: AVCaptureSession = AVCaptureMultiCamSession.isMultiCamSupported
         ? AVCaptureMultiCamSession()
         : AVCaptureSession()
@@ -111,8 +108,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let monoFilter = CIFilter(name: "CIColorMonochrome")
     private let areaAvgFilter = CIFilter(name: "CIAreaAverage")
     private let areaMaxFilter = CIFilter(name: "CIAreaMaximum")
-    private let radialMaskFilter = CIFilter(name: "CIRadialGradient")
     private let blendMaskFilter = CIFilter(name: "CIBlendWithMask")
+
+    private var cachedRectMask: CIImage?
+    private var cachedMaskExtent: CGRect = .zero
 
     private var captureDevice: AVCaptureDevice?
     private var ultraWideDevice: AVCaptureDevice?
@@ -343,7 +342,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     }
                 }
 
-                // Füzyon (0.5+1x) seçiliyse 0.5x Ultra Geniş kamerayı eşzamanlı bağla
                 if lens == .fusion,
                    let uwDevice = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
                    let uwInput = try? AVCaptureDeviceInput(device: uwDevice) {
@@ -384,23 +382,31 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    private func applyExposureToDevice(_ device: AVCaptureDevice, iso: Float, shutter: Double) {
+        do {
+            try device.lockForConfiguration()
+            let format = device.activeFormat
+            let clampedISO = max(format.minISO, min(iso, format.maxISO))
+
+            let desiredDuration = CMTimeMakeWithSeconds(shutter, preferredTimescale: 1_000_000)
+            let clampedDuration = max(format.minExposureDuration, min(desiredDuration, format.maxExposureDuration))
+
+            device.setExposureModeCustom(duration: clampedDuration, iso: clampedISO, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            print("Pozlama hatası: \(error.localizedDescription)")
+        }
+    }
+
     private func updateExposure() {
         sessionQueue.async {
-            guard let device = self.captureDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                let format = device.activeFormat
-                let clampedISO = max(format.minISO, min(self.iso, format.maxISO))
-
-                let desiredDuration = CMTimeMakeWithSeconds(self.shutterSpeed, preferredTimescale: 1_000_000)
-                let minDuration = format.minExposureDuration
-                let maxDuration = format.maxExposureDuration
-                let clampedDuration = max(minDuration, min(desiredDuration, maxDuration))
-
-                device.setExposureModeCustom(duration: clampedDuration, iso: clampedISO, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {
-                print("Pozlama hatası: \(error.localizedDescription)")
+            if let device = self.captureDevice {
+                self.applyExposureToDevice(device, iso: self.iso, shutter: self.shutterSpeed)
+            }
+            // Füzyon modunda çevredeki 0.5x kamerayı da eşzamanlı aydınlat (f/2.4 farkını kapatmak için ISO'yu biraz daha yüksek tut)
+            if let uwDevice = self.ultraWideDevice {
+                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.4)
+                self.applyExposureToDevice(uwDevice, iso: uwISO, shutter: self.shutterSpeed)
             }
         }
     }
@@ -443,7 +449,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        // OTO modunda Gündüz <-> Gece geçişi
         if performanceMode == .auto && now - lastModeSwitchTime >= 1.0 {
             let dayThreshold = Double(minISO + (maxISO - minISO) * 0.28) * (1.0 / 60.0)
             let nightThreshold = Double(minISO + (maxISO - minISO) * 0.45) * (1.0 / 30.0)
@@ -489,26 +494,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
-        // SON ÇARE DİNAMİK FENER: Ortama göre sürekli artıp azalır, ışık yeterliyse anında kapanır
+        // SON ÇARE DİNAMİK FENER (Max %10 ile kilitli, ortama göre sürekli artıp azalır)
         if autoTorchEnabled && resolvedMode != .turbo60 {
             let isSensorMaxed = (iso >= maxISO * 0.96) && (shutterSpeed >= maxSh * 0.90)
             if !torchEnabled {
-                if isSensorMaxed && avgLuma < 0.06 {
+                if isSensorMaxed && avgLuma < 0.055 {
                     DispatchQueue.main.async {
                         self.torchLevel = 0.01
                         self.torchEnabled = true
                     }
                 }
             } else {
-                if avgLuma > 0.20 || iso < maxISO * 0.85 {
+                if avgLuma > 0.18 || iso < maxISO * 0.85 {
                     DispatchQueue.main.async { self.torchEnabled = false }
                 } else {
-                    let lumaError = 0.11 - avgLuma
+                    let lumaError = 0.095 - avgLuma
                     if abs(lumaError) > 0.015 {
-                        let step = Float(lumaError * 0.25)
-                        let nextLevel = max(0.01, min(0.25, torchLevel + step))
+                        let step = Float(lumaError * 0.12)
+                        let nextLevel = max(0.01, min(0.10, torchLevel + step))
 
-                        if nextLevel <= 0.012 && avgLuma > 0.13 {
+                        if nextLevel <= 0.012 && avgLuma > 0.11 {
                             DispatchQueue.main.async { self.torchEnabled = false }
                         } else {
                             DispatchQueue.main.async { self.torchLevel = nextLevel }
@@ -566,26 +571,43 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    // Yumuşak kenarlı dikdörtgen maske (1x görüntünün tamamını korur)
+    private func getRectMask(for extent: CGRect) -> CIImage {
+        if let mask = cachedRectMask, cachedMaskExtent == extent {
+            return mask
+        }
+
+        let innerRect = CGRect(
+            x: extent.width * 0.26,
+            y: extent.height * 0.26,
+            width: extent.width * 0.48,
+            height: extent.height * 0.48
+        )
+        let whiteBox = CIImage(color: .white).cropped(to: innerRect)
+        let blackBg = CIImage(color: .black).cropped(to: extent)
+        let composed = whiteBox.composited(over: blackBg)
+
+        let blurred = composed
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 16.0])
+            .cropped(to: extent)
+
+        cachedRectMask = blurred
+        cachedMaskExtent = extent
+        return blurred
+    }
+
     private func compositeFusion(wideImage: CIImage, ultraWideImage: CIImage) -> CIImage {
         let extent = ultraWideImage.extent
         let scaledWide = wideImage
             .transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
             .transformed(by: CGAffineTransform(translationX: extent.width * 0.25, y: extent.height * 0.25))
 
-        guard let maskGen = radialMaskFilter, let blender = blendMaskFilter else {
+        guard let blender = blendMaskFilter else {
             return scaledWide.composited(over: ultraWideImage)
         }
 
-        maskGen.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: "inputCenter")
-        maskGen.setValue(extent.width * 0.19, forKey: "inputRadius0")
-        maskGen.setValue(extent.width * 0.25, forKey: "inputRadius1")
-        maskGen.setValue(CIColor.white, forKey: "inputColor0")
-        maskGen.setValue(CIColor.black, forKey: "inputColor1")
-
-        guard let mask = maskGen.outputImage?.cropped(to: extent) else {
-            return scaledWide.composited(over: ultraWideImage)
-        }
-
+        let mask = getRectMask(for: extent)
         blender.setValue(scaledWide, forKey: kCIInputImageKey)
         blender.setValue(ultraWideImage, forKey: kCIInputBackgroundImageKey)
         blender.setValue(mask, forKey: kCIInputMaskImageKey)
