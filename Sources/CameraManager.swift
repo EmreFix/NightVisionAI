@@ -599,8 +599,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
 
         // OTO modunda Aydınlık (NORMAL + 0.5x + AF + 60FPS) <-> Karanlık (Fosfor + Gece Lensi + ∞ + GECE)
-        if performanceMode == .auto && now - lastModeSwitchTime >= 1.8 {
-            if smoothedNormalizedExposure < 0.008 && autoIsNightActive {
+        if performanceMode == .auto && now - lastModeSwitchTime >= 1.2 {
+            let isBrightScene = (avgLuma > 0.34) || (smoothedNormalizedExposure < 0.012 && avgLuma > 0.22)
+            let isDarkScene = (avgLuma < 0.11 && smoothedNormalizedExposure > 0.020)
+
+            if isBrightScene && autoIsNightActive {
                 autoIsNightActive = false
                 lastModeSwitchTime = now
                 DispatchQueue.main.async {
@@ -617,7 +620,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 } else {
                     applyFrameRate(for: .auto)
                 }
-            } else if smoothedNormalizedExposure > 0.025 && !autoIsNightActive {
+            } else if isDarkScene && !autoIsNightActive {
                 autoIsNightActive = true
                 lastModeSwitchTime = now
                 let nightFilter = preferredNightFilter
