@@ -157,16 +157,18 @@ struct ContentView: View {
                                 camera.infinityFocusLocked.toggle()
                             }
 
+                            // 4'lü Mod Seçici: OTO -> GECE -> 60FPS -> EKO
                             HudToggleButton(
                                 label: camera.performanceMode.rawValue,
-                                isActive: camera.performanceMode == .night,
+                                isActive: camera.performanceMode != .eco,
                                 accent: hudAccent
                             ) {
                                 camera.cyclePerformanceMode()
                             }
 
-                            HudToggleButton(label: "OTO", isActive: camera.autoSync, accent: hudAccent) {
-                                camera.autoSync.toggle()
+                            // Otomatik Pozlama / Akıllı Ayar (AE)
+                            HudToggleButton(label: "AE", isActive: camera.autoExposure, accent: hudAccent) {
+                                camera.autoExposure.toggle()
                             }
 
                             HudToggleButton(label: "AI", isActive: camera.enableVisionAI, accent: hudAccent) {
@@ -207,7 +209,7 @@ struct ContentView: View {
                                 title: "ENSTANTANE",
                                 valueText: "1/\(Int(round(1.0 / camera.shutterSpeed)))s",
                                 value: $camera.shutterSpeed,
-                                range: (1.0 / 4000.0)...(1.0 / 12.0),
+                                range: (1.0 / 4000.0)...(1.0 / 15.0),
                                 accent: hudAccent
                             )
 
