@@ -693,7 +693,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         } else {
             let activeDark = max(0.0, min(1.0, (darknessScore - 0.15) / 0.85))
             targetShadow = min(1.0, activeDark * 1.05)
-            targetDenoise = min(0.75, activeDark * 0.75)
+            targetDenoise = min(0.55, activeDark * 0.55)
 
             let boostBase = max(0.0, min(1.0, (activeDark - 0.30) / 0.70))
             let safeBoost = boostBase * (1.0 - highlightRisk * 0.40)
@@ -802,7 +802,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
 
         let now = CACurrentMediaTime()
-        let visionInterval = (effectiveMode() == .eco) ? 0.35 : 0.12
+        let visionInterval = (effectiveMode() == .eco) ? 0.35 : 0.15
         guard !isProcessingVision, now - lastVisionTime >= visionInterval else { return }
 
         isProcessingVision = true
@@ -812,14 +812,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             defer { self.isProcessingVision = false }
 
             let rectRequest = VNDetectHumanRectanglesRequest()
-            rectRequest.upperBodyOnly = false
+            rectRequest.upperBodyOnly = true
 
             var requests: [VNRequest] = [rectRequest]
             var segRequest: VNGeneratePersonSegmentationRequest?
 
             if #available(iOS 15.0, *) {
                 let req = VNGeneratePersonSegmentationRequest()
-                req.qualityLevel = .fast
+                req.qualityLevel = .balanced
                 req.outputPixelFormat = kCVPixelFormatType_OneComponent8
                 segRequest = req
                 requests.append(req)
@@ -832,8 +832,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
                 var newMask: CIImage? = nil
                 if #available(iOS 15.0, *),
-                   let pixelBuffer = segRequest?.results?.first?.pixelBuffer,
-                   !boxes.isEmpty {
+                   let pixelBuffer = segRequest?.results?.first?.pixelBuffer {
                     newMask = CIImage(cvPixelBuffer: pixelBuffer)
                 }
 
@@ -869,15 +868,22 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let scaleX = extent.width / mask.extent.width
         let scaleY = extent.height / mask.extent.height
-        let scaledMask = mask.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY)).cropped(to: extent)
 
-        let dilated = scaledMask
+        let cleanMask = mask
+            .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            .applyingFilter("CIColorControls", parameters: [
+                kCIInputContrastKey: 2.2,
+                kCIInputBrightnessKey: -0.25
+            ])
+            .cropped(to: extent)
+
+        let dilated = cleanMask
             .clampedToExtent()
-            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 3.5])
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 3.0])
             .cropped(to: extent)
 
         let outlineMask = dilated
-            .applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: scaledMask])
+            .applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: cleanMask])
             .cropped(to: extent)
 
         let outlineColor: CIColor
@@ -885,17 +891,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         switch selectedFilter {
         case .green, .whitePhosphor, .normal:
             outlineColor = CIColor(red: 1.0, green: 0.45, blue: 0.05, alpha: 1.0)
-            fillColor = CIColor(red: 1.0, green: 0.65, blue: 0.10, alpha: 0.28)
+            fillColor = CIColor(red: 1.0, green: 0.65, blue: 0.10, alpha: 0.24)
         case .red:
             outlineColor = CIColor(red: 0.10, green: 0.95, blue: 1.0, alpha: 1.0)
-            fillColor = CIColor(red: 0.15, green: 0.85, blue: 1.0, alpha: 0.25)
+            fillColor = CIColor(red: 0.15, green: 0.85, blue: 1.0, alpha: 0.22)
         }
 
         let thermalFill = CIImage(color: fillColor).cropped(to: extent)
         let tintedPerson = thermalFill.composited(over: baseImage)
         var result = tintedPerson.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: baseImage,
-            kCIInputMaskImageKey: scaledMask
+            kCIInputMaskImageKey: cleanMask
         ]).cropped(to: extent)
 
         let ribbonImage = CIImage(color: outlineColor).cropped(to: extent)
@@ -924,10 +930,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
         }
 
-        if denoiseStrength > 0.05, let filter = noiseFilter {
+        if denoiseStrength > 0.08, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.10, forKey: "inputNoiseLevel")
-            filter.setValue(0.45, forKey: "inputSharpness")
+            filter.setValue(denoiseStrength * 0.055, forKey: "inputNoiseLevel")
+            filter.setValue(0.60, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
@@ -952,9 +958,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
 
         if let filter = sharpenFilter {
-            let adaptiveSharpness = max(0.18, 0.55 - (denoiseStrength * 0.50))
+            let adaptiveSharpness = max(0.38, 0.62 - (denoiseStrength * 0.30))
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.2, forKey: kCIInputRadiusKey)
+            filter.setValue(1.15, forKey: kCIInputRadiusKey)
             filter.setValue(adaptiveSharpness, forKey: kCIInputIntensityKey)
             if let out = filter.outputImage { image = out }
         }
@@ -986,7 +992,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // Algılanan insanın etrafına parlak şerit ve termal vurgu ekle
         image = applyPersonOutlineOverlay(to: image, extent: extent)
 
         if let cgImage = ciContext.createCGImage(image, from: extent) {
