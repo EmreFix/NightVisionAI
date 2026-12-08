@@ -1,0 +1,43 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Kodu İndir
+        uses: actions/checkout@v4
+
+      - name: XcodeGen Kur
+        run: brew install xcodegen
+
+      - name: Xcode Projesini Oluştur
+        run: xcodegen generate
+
+      - name: Uygulamayı Derle (İmzasız)
+        run: |
+          xcodebuild -project NightVisionAI.xcodeproj \
+            -scheme NightVisionAI \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR=$PWD/build \
+            build
+
+      - name: IPA Paketini Oluştur
+        run: |
+          mkdir -p Payload
+          cp -r build/NightVisionAI.app Payload/
+          zip -r NightVisionAI.ipa Payload
+
+      - name: IPA Dosyasını Yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightVisionAI-IPA
+          path: NightVisionAI.ipa
