@@ -82,7 +82,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.session.addOutput(self.videoOutput)
             }
 
-            // Dikey yön ve düşük gecikmeli donanımsal stabilizasyon
             if let connection = self.videoOutput.connection(with: .video) {
                 if connection.isVideoOrientationSupported {
                     connection.videoOrientation = .portrait
@@ -164,33 +163,44 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetDenoise: Double
 
         if luma < 0.08 {
+            // Çok karanlık ortam
             targetISO = maxISO
             targetShutter = 1.0 / 12.0
             targetShadow = 0.95
             targetBoost = 1.4
             targetDenoise = 0.65
         } else if luma < 0.22 {
+            // Loş ortam
             targetISO = minISO + (maxISO - minISO) * 0.75
             targetShutter = 1.0 / 24.0
             targetShadow = 0.70
             targetBoost = 0.6
             targetDenoise = 0.45
-        } else if luma < 0.45 {
-            targetISO = minISO + (maxISO - minISO) * 0.35
+        } else if luma < 0.38 {
+            // Yarı aydınlık iç mekan
+            targetISO = minISO + (maxISO - minISO) * 0.25
             targetShutter = 1.0 / 40.0
-            targetShadow = 0.35
-            targetBoost = 0.15
-            targetDenoise = 0.25
-        } else {
-            targetISO = minISO + (maxISO - minISO) * 0.10
-            targetShutter = 1.0 / 60.0
-            targetShadow = 0.10
+            targetShadow = 0.25
+            targetBoost = 0.1
+            targetDenoise = 0.15
+        } else if luma < 0.55 {
+            // Normal aydınlık ortam (tüm yapay destekler 0)
+            targetISO = minISO
+            targetShutter = min(1.0 / 60.0, max(1.0 / 2000.0, self.shutterSpeed))
+            targetShadow = 0.0
             targetBoost = 0.0
-            targetDenoise = 0.10
+            targetDenoise = 0.0
+        } else {
+            // Güneşli / Çok parlak ortam (patlama gidene kadar enstantaneyi hızlandırır)
+            targetISO = minISO
+            targetShutter = max(1.0 / 4000.0, self.shutterSpeed * 0.45)
+            targetShadow = 0.0
+            targetBoost = 0.0
+            targetDenoise = 0.0
         }
 
-        let smooth: Double = 0.35
-        let smoothF: Float = 0.35
+        let smooth: Double = 0.45
+        let smoothF: Float = 0.45
 
         DispatchQueue.main.async {
             self.iso = self.iso + (targetISO - self.iso) * smoothF
