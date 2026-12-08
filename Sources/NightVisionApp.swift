@@ -157,7 +157,7 @@ struct ContentView: View {
                                 camera.infinityFocusLocked.toggle()
                             }
 
-                            // 4'lü Mod Seçici: OTO -> GECE -> 60FPS -> EKO
+                            // 4'lü Mod Seçici: GECE -> OTO -> 60FPS -> EKO
                             HudToggleButton(
                                 label: camera.performanceMode.rawValue,
                                 isActive: camera.performanceMode != .eco,
@@ -254,13 +254,14 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Lens Seçici (0.5x / 1x / 2x) + Nişangah
-                    HStack(spacing: 8) {
+                    // Lens Seçici (0.5+1x / 0.5x / 1x / 2x) + Nişangah
+                    HStack(spacing: 6) {
                         ForEach(CameraLens.allCases, id: \.self) { lens in
                             Button(action: { camera.switchLens(to: lens) }) {
                                 Text(lens.rawValue)
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .frame(width: 44, height: 30)
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 30)
                                     .background(camera.selectedLens == lens ? hudAccent : Color.black.opacity(0.65))
                                     .foregroundColor(camera.selectedLens == lens ? .black : hudAccent)
                                     .overlay(Capsule().stroke(hudAccent.opacity(0.5), lineWidth: 1))
