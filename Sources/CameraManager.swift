@@ -372,7 +372,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
             let clampedFPS = min(targetFPS, maxSupported)
             let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
-            let maxDuration = allowSlowShutter ? CMTime(value: 1, timescale: 15) : minDuration
+            let maxDuration = allowSlowShutter ? CMTime(value: 1, timescale: 10) : minDuration
             device.activeVideoMinFrameDuration = minDuration
             device.activeVideoMaxFrameDuration = maxDuration
 
@@ -530,7 +530,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.applyExposureToDevice(device, iso: self.iso, shutter: self.shutterSpeed)
             }
             if let uwDevice = self.ultraWideDevice {
-                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.28)
+                let mult: Float = (self.effectiveMode() == .night) ? 1.35 : 1.18
+                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * mult)
                 self.applyExposureToDevice(uwDevice, iso: uwISO, shutter: self.shutterSpeed)
             }
         }
@@ -556,8 +557,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func runSmartSceneAnalysis(on rawImage: CIImage) {
         let now = CACurrentMediaTime()
-        let activeMode = effectiveMode()
-        let interval = (activeMode == .eco) ? 0.20 : 0.12
+        let resolvedMode = effectiveMode()
+        let interval = (resolvedMode == .eco) ? 0.20 : 0.12
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
 
@@ -565,35 +566,34 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         smoothedLuma = smoothedLuma * 0.80 + avgLuma * 0.20
 
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
-        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.82) / 0.18))
+        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.84) / 0.16))
 
-        currentHighlightCompression = torchEnabled ? 0.35 : (0.58 - highlightRisk * 0.23)
+        currentHighlightCompression = torchEnabled ? 0.35 : (0.56 - highlightRisk * 0.20)
 
-        let targetLuma = 0.26
-        let safeLuma = max(avgLuma, 0.010)
-        let factor = min(2.35, max(0.55, targetLuma / safeLuma))
+        let targetLuma: Double = (resolvedMode == .night) ? 0.36 : 0.28
+        let safeLuma = max(avgLuma, 0.008)
+        let maxFactor: Double = (resolvedMode == .night) ? 3.50 : 2.35
+        let factor = min(maxFactor, max(0.55, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
-
-        let resolvedMode = effectiveMode()
 
         let minSh = 1.0 / 4000.0
         let baseSh: Double
         let maxSh: Double
         switch resolvedMode {
         case .night:
-            baseSh = 1.0 / 30.0
-            maxSh = 1.0 / 15.0
+            baseSh = 1.0 / 24.0
+            maxSh = 1.0 / 10.0
         case .turbo60:
             baseSh = 1.0 / 60.0
-            maxSh = 1.0 / 30.0
+            maxSh = 1.0 / 24.0
         case .eco:
             baseSh = 1.0 / 24.0
-            maxSh = 1.0 / 24.0
+            maxSh = 1.0 / 20.0
         case .auto:
             baseSh = 1.0 / 30.0
-            maxSh = 1.0 / 15.0
+            maxSh = 1.0 / 12.0
         }
 
         if autoTorchEnabled && resolvedMode != .turbo60 {
@@ -632,7 +632,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.23 && avgLuma <= 0.29 {
+        if avgLuma >= targetLuma - 0.03 && avgLuma <= targetLuma + 0.04 {
             return
         }
 
@@ -658,18 +658,23 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetDenoise: Double
         let targetBoost: Float
 
-        if resolvedMode == .turbo60 && darknessScore < 0.25 {
-            targetShadow = 0.12
-            targetDenoise = 0.0
-            targetBoost = 0.12
-        } else {
+        if resolvedMode == .night {
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.04) / 0.96))
+            targetShadow = min(1.0, 0.35 + activeDark * 0.65 * (1.0 - highlightRisk * 0.15))
+            targetDenoise = min(0.18, activeDark * 0.18)
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.04) / 0.96))
+            targetBoost = Float(min(2.35, 0.30 + boostBase * 2.05 * (1.0 - highlightRisk * 0.25)))
+        } else if resolvedMode == .turbo60 {
             let activeDark = max(0.0, min(1.0, (darknessScore - 0.08) / 0.92))
-            targetShadow = min(0.95, 0.18 + activeDark * 0.77 * (1.0 - highlightRisk * 0.25))
+            targetShadow = min(0.75, 0.22 + activeDark * 0.53 * (1.0 - highlightRisk * 0.35))
+            targetDenoise = min(0.45, activeDark * 0.45)
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.12) / 0.88))
+            targetBoost = Float(min(1.25, 0.14 + boostBase * 1.11 * (1.0 - highlightRisk * 0.45)))
+        } else {
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.10) / 0.90))
+            targetShadow = min(0.80, 0.18 + activeDark * 0.62)
             targetDenoise = min(0.35, activeDark * 0.35)
-
-            let boostBase = max(0.0, min(1.0, (activeDark - 0.10) / 0.90))
-            let safeBoost = boostBase * (1.0 - highlightRisk * 0.45)
-            targetBoost = Float(min(1.45, 0.12 + safeBoost * 1.33))
+            targetBoost = Float(min(1.40, 0.12 + activeDark * 1.28))
         }
 
         let targetStealth: Double
@@ -821,14 +826,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
+        let resolvedMode = effectiveMode()
+
         if denoiseStrength > 0.15, let filter = noiseFilter {
+            let noiseMult: Double = (resolvedMode == .night) ? 0.022 : 0.042
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.035, forKey: "inputNoiseLevel")
-            filter.setValue(0.75, forKey: "inputSharpness")
+            filter.setValue(denoiseStrength * noiseMult, forKey: "inputNoiseLevel")
+            filter.setValue(0.80, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
-        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.58, let filter = shadowFilter {
+        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.56, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
             filter.setValue(currentHighlightCompression, forKey: "inputHighlightAmount")
@@ -836,24 +844,28 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
 
         if digitalBoost > 0.02, let filter = exposureFilter {
+            let boostMult: Float = (resolvedMode == .night) ? 0.92 : 0.65
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 0.65, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * boostMult, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
         if let filter = sharpenFilter {
+            let sharpIntensity: Double = (resolvedMode == .night) ? 0.45 : 0.68
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(1.0, forKey: kCIInputRadiusKey)
-            filter.setValue(0.55, forKey: kCIInputIntensityKey)
+            filter.setValue(sharpIntensity, forKey: kCIInputIntensityKey)
             if let out = filter.outputImage { image = out }
         }
 
         runHumanDetection(on: image)
 
         if let filter = contrastFilter {
+            let contrastVal: Double = (selectedFilter == .normal) ? 1.05 : ((resolvedMode == .night) ? 1.10 : 1.18)
+            let brightnessVal: Double = (selectedFilter == .normal) ? 0.0 : ((resolvedMode == .night) ? 0.03 : 0.01)
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.04 : 1.15, forKey: kCIInputContrastKey)
-            filter.setValue(0.0, forKey: kCIInputBrightnessKey)
+            filter.setValue(contrastVal, forKey: kCIInputContrastKey)
+            filter.setValue(brightnessVal, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
