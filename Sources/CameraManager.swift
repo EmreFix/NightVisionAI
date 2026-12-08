@@ -52,12 +52,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var enableVisionAI: Bool = true
     @Published var autoSync: Bool = true
 
+    // Gece moduna otomatik geçerken kullanılacak tercih edilen fosfor rengi
+    private var preferredNightFilter: NVGFilter = .green
+
     // Odak Kilidi: true = Sonsuz/Hiperfokal (∞), false = Otomatik Odak (AF)
     @Published var infinityFocusLocked: Bool = true {
         didSet { applyFocusMode() }
     }
 
-    // Yapay Zeka Destekli Otomatik Fener
+    // Yapay Zeka Destekli Otomatik Fener (Bantlı kullanım için optimize)
     @Published var autoTorchEnabled: Bool = false {
         didSet {
             if !autoTorchEnabled {
@@ -68,7 +71,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var torchEnabled: Bool = false {
         didSet { updateTorch() }
     }
-    @Published var torchLevel: Float = 0.01 {
+    @Published var torchLevel: Float = 0.05 {
         didSet {
             if torchEnabled { updateTorch() }
         }
@@ -103,6 +106,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var isProcessingVision = false
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
+    private var lastModeSwitchTime: TimeInterval = 0
 
     override init() {
         super.init()
@@ -121,6 +125,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         default:
             break
+        }
+    }
+
+    func selectFilter(_ filter: NVGFilter) {
+        DispatchQueue.main.async {
+            self.selectedFilter = filter
+            if filter != .normal {
+                self.preferredNightFilter = filter
+            }
         }
     }
 
@@ -211,7 +224,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
                 let clampedFPS = min(targetFPS, maxSupported)
                 let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
-                let maxDuration = (mode == .night) ? CMTime(value: 1, timescale: 15) : minDuration
+                // GECE modunda enstantanenin 1/12s'ye kadar açılmasına izin ver (maksimum ışık)
+                let maxDuration = (mode == .night) ? CMTime(value: 1, timescale: 12) : minDuration
                 device.activeVideoMinFrameDuration = minDuration
                 device.activeVideoMaxFrameDuration = maxDuration
 
@@ -312,7 +326,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         guard let avgFilter = areaAvgFilter else { return }
 
-        // Tüm ekran ortalamasını ölç (orta aydınlıkta ve fenerde patlamayı önler)
         avgFilter.setValue(rawImage, forKey: kCIInputImageKey)
         avgFilter.setValue(CIVector(cgRect: rawImage.extent), forKey: kCIInputExtentKey)
         guard let outputImage = avgFilter.outputImage else { return }
@@ -329,48 +342,100 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
 
-        // Otomatik Gizli Fener Kontrolü (Sadece zifiri karanlıkta açılır)
-        if autoTorchEnabled {
-            let isMaxedOut = iso >= maxISO * 0.92
-            if !torchEnabled {
-                if isMaxedOut && luma < 0.09 {
+        let targetLuma = 0.23
+        let safeLuma = max(luma, 0.012)
+        let factor = min(3.2, max(0.25, targetLuma / safeLuma))
+
+        let currentExposure = Double(iso) * shutterSpeed
+        let newExposure = currentExposure * factor
+
+        // Ortam ışığına göre otomatik GECE (Fosfor) <-> 60FPS (Normal) geçiş eşikleri
+        let dayExposureThreshold = Double(minISO + (maxISO - minISO) * 0.30) * (1.0 / 60.0)
+        let nightExposureThreshold = Double(minISO + (maxISO - minISO) * 0.50) * (1.0 / 30.0)
+
+        var activeMode = performanceMode
+
+        if now - lastModeSwitchTime >= 1.0 {
+            if newExposure < dayExposureThreshold {
+                // İnsan gözünün rahat görebileceği kadar ışık var -> 60FPS + NORMAL
+                if performanceMode != .turbo60 && performanceMode != .eco {
+                    activeMode = .turbo60
+                    lastModeSwitchTime = now
                     DispatchQueue.main.async {
-                        self.torchLevel = 0.01
+                        self.performanceMode = .turbo60
+                        self.selectedFilter = .normal
+                        if self.autoTorchEnabled && self.torchEnabled {
+                            self.torchEnabled = false
+                        }
+                    }
+                    applyFrameRate(for: .turbo60)
+                } else if selectedFilter != .normal {
+                    lastModeSwitchTime = now
+                    DispatchQueue.main.async {
+                        self.selectedFilter = .normal
+                        if self.autoTorchEnabled && self.torchEnabled {
+                            self.torchEnabled = false
+                        }
+                    }
+                }
+            } else if newExposure > nightExposureThreshold {
+                // Işık yetersiz -> GECE modu + Tercih edilen Fosfor filtresi
+                if performanceMode != .night && performanceMode != .eco {
+                    activeMode = .night
+                    lastModeSwitchTime = now
+                    let nightFilter = preferredNightFilter
+                    DispatchQueue.main.async {
+                        self.performanceMode = .night
+                        self.selectedFilter = nightFilter
+                    }
+                    applyFrameRate(for: .night)
+                } else if selectedFilter == .normal {
+                    lastModeSwitchTime = now
+                    let nightFilter = preferredNightFilter
+                    DispatchQueue.main.async {
+                        self.selectedFilter = nightFilter
+                    }
+                }
+            }
+        }
+
+        // Bantlı Otomatik Gizli Fener Kontrolü (Sadece zifiri karanlıkta açılır)
+        if autoTorchEnabled && activeMode != .turbo60 {
+            let isMaxedOut = iso >= maxISO * 0.90
+            if !torchEnabled {
+                if isMaxedOut && luma < 0.11 {
+                    DispatchQueue.main.async {
+                        self.torchLevel = 0.05
                         self.torchEnabled = true
                     }
                 }
             } else {
-                // Fener açıkken ortam aydınlandıysa veya çok yakına bakılıyorsa kıs / kapat
-                if luma > 0.32 || iso < maxISO * 0.65 {
-                    if torchLevel > 0.015 {
-                        let nextLevel = max(0.01, torchLevel - 0.02)
+                if luma > 0.34 || iso < maxISO * 0.65 {
+                    if torchLevel > 0.06 {
+                        let nextLevel = max(0.03, torchLevel - 0.05)
                         DispatchQueue.main.async { self.torchLevel = nextLevel }
                     } else {
                         DispatchQueue.main.async { self.torchEnabled = false }
                     }
-                } else if isMaxedOut && luma < 0.08 && torchLevel < 0.12 {
-                    // Hâlâ çok karanlıksa gizliliği bozmadan (max %12) kademeli artır
-                    let nextLevel = min(0.12, torchLevel + 0.02)
+                } else if isMaxedOut && luma < 0.10 && torchLevel < 0.45 {
+                    // Bant ışığı kıstığı için karanlık sürerse %45'e kadar kademeli destek verir
+                    let nextLevel = min(0.45, torchLevel + 0.05)
                     DispatchQueue.main.async { self.torchLevel = nextLevel }
                 }
             }
         }
 
-        // Orta aydınlıkta patlamayı önleyen dengeli hedef aralığı (0.16 - 0.28)
-        if luma >= 0.16 && luma <= 0.28 {
+        // Dengeli parlaklık aralığındaysa pozlamayı değiştirme
+        if luma >= 0.17 && luma <= 0.30 {
             return
         }
-
-        let targetLuma = 0.21
-        let safeLuma = max(luma, 0.015)
-        let factor = min(3.0, max(0.25, targetLuma / safeLuma))
 
         let minSh = 1.0 / 4000.0
         let maxSh: Double
         let baseSh: Double
-        switch performanceMode {
+        switch activeMode {
         case .night:
-            maxSh = 1.0 / 15.0
+            maxSh = 1.0 / 12.0
             baseSh = 1.0 / 30.0
         case .turbo60:
             maxSh = 1.0 / 30.0
@@ -379,9 +444,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 24.0
             baseSh = 1.0 / 24.0
         }
-
-        let currentExposure = Double(iso) * shutterSpeed
-        let newExposure = currentExposure * factor
 
         var nextISO = minISO
         var nextShutter = minSh
@@ -393,31 +455,31 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             nextShutter = baseSh
             nextISO = Float(max(Double(minISO), min(Double(maxISO), newExposure / baseSh)))
         } else {
+            // Işık yetersiz -> ISO ve Enstantaneyi sonuna kadar aç
             nextISO = maxISO
             nextShutter = min(maxSh, newExposure / Double(maxISO))
         }
 
-        // Orta aydınlıkta patlamayı engellemek için yapay destekler sadece gerçek karanlıkta açılır
         let isoRatio = Double((nextISO - minISO) / max(1.0, maxISO - minISO))
         let nextShadow: Double
         let nextBoost: Float
         let nextDenoise: Double
 
-        if isoRatio < 0.50 {
-            // Aydınlık ve orta aydınlık ortam: yapay destekler tamamen kapalı
+        if activeMode == .turbo60 || isoRatio < 0.45 {
+            // Aydınlık / 60FPS Normal Mod: tüm yapay destekler 0
             nextShadow = 0.0
             nextBoost = 0.0
             nextDenoise = 0.0
-        } else if isoRatio < 0.90 {
-            // Loş ortam: sadece hafif gölge açma ve denoise, boost kapalı
-            nextShadow = (isoRatio - 0.50) * 0.70
-            nextBoost = 0.0
-            nextDenoise = (isoRatio - 0.40) * 0.55
+        } else if isoRatio < 0.85 {
+            // Loş ortam
+            nextShadow = (isoRatio - 0.45) * 1.1
+            nextBoost = Float((isoRatio - 0.45) * 0.6)
+            nextDenoise = (isoRatio - 0.35) * 0.6
         } else {
-            // Zifiri / Çok karanlık ortam: tam gece görüş desteği
-            nextShadow = 0.85
-            nextBoost = luma < 0.10 ? 0.90 : 0.35
-            nextDenoise = 0.55
+            // Karanlık Gece Modu: ayarları fulle
+            nextShadow = 1.0
+            nextBoost = luma < 0.14 ? 1.8 : 1.0
+            nextDenoise = 0.65
         }
 
         DispatchQueue.main.async {
@@ -480,9 +542,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 2. Gece Görüş Gama Eğrisi (Sadece gerçek karanlıkta devreye girer)
+        // 2. Gece Görüş Gama Eğrisi
         if shadowLift > 0.35, let filter = gammaFilter {
-            let gammaPower = max(0.60, 1.0 - ((shadowLift - 0.35) * 0.55))
+            let gammaPower = max(0.52, 1.0 - ((shadowLift - 0.35) * 0.65))
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(gammaPower, forKey: "inputPower")
             if let out = filter.outputImage { image = out }
