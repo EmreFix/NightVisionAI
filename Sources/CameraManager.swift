@@ -52,11 +52,16 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var enableVisionAI: Bool = true
     @Published var autoSync: Bool = true
 
-    // Gizli Fener (Stealth Torch) — %1 (0.01) ile %100 (1.0) arası
+    // Odak Kilidi: true = Sonsuz/Hiperfokal (∞), false = Otomatik Odak (AF)
+    @Published var infinityFocusLocked: Bool = true {
+        didSet { applyFocusMode() }
+    }
+
+    // Kademeli Gizli Fener: Kapalı -> %1 -> %5 -> %20
     @Published var torchEnabled: Bool = false {
         didSet { updateTorch() }
     }
-    @Published var torchLevel: Float = 0.02 {
+    @Published var torchLevel: Float = 0.01 {
         didSet {
             if torchEnabled { updateTorch() }
         }
@@ -82,6 +87,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let gammaFilter = CIFilter(name: "CIGammaAdjust")
     private let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust")
     private let exposureFilter = CIFilter(name: "CIExposureAdjust")
+    private let sharpenFilter = CIFilter(name: "CIUnsharpMask")
     private let contrastFilter = CIFilter(name: "CIColorControls")
     private let monoFilter = CIFilter(name: "CIColorMonochrome")
     private let areaAvgFilter = CIFilter(name: "CIAreaAverage")
@@ -129,6 +135,22 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         applyFrameRate(for: nextMode)
     }
 
+    // Tek dokunuşla kademeli fener: Kapalı -> %1 -> %5 -> %20 -> Kapalı
+    func cycleTorch() {
+        DispatchQueue.main.async {
+            if !self.torchEnabled {
+                self.torchLevel = 0.01
+                self.torchEnabled = true
+            } else if self.torchLevel < 0.03 {
+                self.torchLevel = 0.05
+            } else if self.torchLevel < 0.12 {
+                self.torchLevel = 0.20
+            } else {
+                self.torchEnabled = false
+            }
+        }
+    }
+
     private func updateTorch() {
         sessionQueue.async {
             guard let device = self.captureDevice, device.hasTorch, device.isTorchAvailable else { return }
@@ -147,6 +169,32 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    private func applyFocusMode() {
+        sessionQueue.async {
+            guard let device = self.captureDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if self.infinityFocusLocked {
+                    if device.isLockingFocusWithCustomLensPositionSupported {
+                        device.setFocusModeLocked(lensPosition: 0.80, completionHandler: nil)
+                    } else if device.isFocusModeSupported(.locked) {
+                        device.focusMode = .locked
+                    }
+                } else {
+                    if device.isFocusPointOfInterestSupported {
+                        device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                    }
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                print("Fokus hatası: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func applyFrameRate(for mode: PerformanceMode) {
         sessionQueue.async {
             guard let device = self.captureDevice else { return }
@@ -160,7 +208,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             do {
                 try device.lockForConfiguration()
 
-                // 720p binned (daha fazla ışık toplayan) ve hedef FPS destekli formatı seç
                 let bestFormat = device.formats.first { format in
                     let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
                     let supportsFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
@@ -173,26 +220,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
                 let clampedFPS = min(targetFPS, maxSupported)
                 let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
-
-                // GECE modunda enstantanenin 1/15s'ye inmesine izin ver (2x daha fazla ışık)
                 let maxDuration = (mode == .night) ? CMTime(value: 1, timescale: 15) : minDuration
                 device.activeVideoMinFrameDuration = minDuration
                 device.activeVideoMaxFrameDuration = maxDuration
 
-                // Donanımsal düşük ışık güçlendirmesi
                 if device.isLowLightBoostSupported {
                     device.automaticallyEnablesLowLightBoostWhenAvailable = true
-                }
-
-                // Merkezdeki nişangaha kalıcı odaklama
-                if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
-                }
-                if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                }
-                if device.isAutoFocusRangeRestrictionSupported {
-                    device.autoFocusRangeRestriction = .none
                 }
 
                 device.unlockForConfiguration()
@@ -204,10 +237,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     self.maxISO = formatMaxISO
                     self.iso = max(formatMinISO, min(self.iso, formatMaxISO))
                 }
+                self.applyFocusMode()
                 self.updateExposure()
                 self.updateTorch()
             } catch {
-                print("FPS/Fokus ayarlama hatası: \(error.localizedDescription)")
+                print("FPS ayarlama hatası: \(error.localizedDescription)")
             }
         }
     }
@@ -287,18 +321,23 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         guard let avgFilter = areaAvgFilter else { return }
 
-        // Merkezdeki nişangah bölgesini (%30 x %30) ölç
-        let w = rawImage.extent.width
-        let h = rawImage.extent.height
-        let centerRect = CGRect(
-            x: rawImage.extent.origin.x + w * 0.35,
-            y: rawImage.extent.origin.y + h * 0.35,
-            width: w * 0.30,
-            height: h * 0.30
-        )
+        // Fener açıkken tüm ekranı ölç (merkez parlamasından dolayı etraf kararmasın), kapalıyken merkezi ölç
+        let measureRect: CGRect
+        if torchEnabled {
+            measureRect = rawImage.extent
+        } else {
+            let w = rawImage.extent.width
+            let h = rawImage.extent.height
+            measureRect = CGRect(
+                x: rawImage.extent.origin.x + w * 0.35,
+                y: rawImage.extent.origin.y + h * 0.35,
+                width: w * 0.30,
+                height: h * 0.30
+            )
+        }
 
         avgFilter.setValue(rawImage, forKey: kCIInputImageKey)
-        avgFilter.setValue(CIVector(cgRect: centerRect), forKey: kCIInputExtentKey)
+        avgFilter.setValue(CIVector(cgRect: measureRect), forKey: kCIInputExtentKey)
         guard let outputImage = avgFilter.outputImage else { return }
 
         var bitmap = [UInt8](repeating: 0, count: 4)
@@ -313,7 +352,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
 
-        // Dengeli hedef aralığı (0.22 - 0.36)
         if luma >= 0.22 && luma <= 0.36 {
             return
         }
@@ -360,17 +398,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let nextDenoise: Double
 
         if isoRatio < 0.30 {
-            // Aydınlık ortam
-            nextShadow = 0.0
+            nextShadow = torchEnabled ? 0.35 : 0.0
             nextBoost = 0.0
             nextDenoise = 0.0
         } else if isoRatio < 0.88 {
-            // Loş ortam
-            nextShadow = (isoRatio - 0.30) * 0.85
+            nextShadow = max(torchEnabled ? 0.55 : 0.0, (isoRatio - 0.30) * 0.85)
             nextBoost = Float((isoRatio - 0.30) * 0.35)
             nextDenoise = isoRatio * 0.40
         } else {
-            // Karanlık / Gece: donanım tavan yaptığında güçlü gama + gölge açma
             nextShadow = 0.90
             nextBoost = luma < 0.12 ? 1.1 : 0.55
             nextDenoise = 0.55
@@ -385,7 +420,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    private func runHumanDetection(on pixelBuffer: CVPixelBuffer) {
+    // Artık ham karanlık kareye değil, aydınlatılmış ve keskinleştirilmiş görüntüye bakar
+    private func runHumanDetection(on enhancedImage: CIImage) {
         guard enableVisionAI else {
             if !detectedHumans.isEmpty {
                 DispatchQueue.main.async { self.detectedHumans = [] }
@@ -405,7 +441,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let request = VNDetectHumanRectanglesRequest()
             request.upperBodyOnly = false
 
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            let handler = VNImageRequestHandler(ciImage: enhancedImage, orientation: .up, options: [:])
             do {
                 try handler.perform([request])
                 let boxes = (request.results ?? []).map { $0.boundingBox }
@@ -423,8 +459,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        runHumanDetection(on: pixelBuffer)
-
         var image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent
 
@@ -438,7 +472,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 2. Gerçek Gece Görüş Gama Eğrisi (Karanlık detayları patlatmadan kaldırır)
+        // 2. Gerçek Gece Görüş Gama Eğrisi
         if shadowLift > 0.15, let filter = gammaFilter {
             let gammaPower = max(0.55, 1.0 - (shadowLift * 0.42))
             filter.setValue(image, forKey: kCIInputImageKey)
@@ -446,11 +480,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 3. Gölge Açma + Parlama Bastırma
-        if shadowLift > 0.05, let filter = shadowFilter {
+        // 3. Gölge Açma + Fener Parlaması Bastırma
+        if shadowLift > 0.05 || torchEnabled, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
-            filter.setValue(0.65, forKey: "inputHighlightAmount")
+            // Fener açıkken parlak noktaları agresif bastır (0.35), kapalıyken dengeli (0.65)
+            filter.setValue(torchEnabled ? 0.35 : 0.65, forKey: "inputHighlightAmount")
             if let out = filter.outputImage { image = out }
         }
 
@@ -461,7 +496,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 5. NVG Kontrast & Siyah Dengesi
+        // 5. Kenar Keskinleştirme (Karanlıkta siluetleri belirginleştirir)
+        if let filter = sharpenFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(1.5, forKey: kCIInputRadiusKey)
+            filter.setValue(0.45, forKey: kCIInputIntensityKey)
+            if let out = filter.outputImage { image = out }
+        }
+
+        // 6. Aydınlatılmış ve keskinleştirilmiş görüntü üzerinde İnsan Algılama (Fosfor boyamadan önce)
+        runHumanDetection(on: image)
+
+        // 7. NVG Kontrast & Siyah Dengesi
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(selectedFilter == .normal ? 1.08 : 1.22, forKey: kCIInputContrastKey)
@@ -469,7 +515,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 6. P43 Yeşil / P45 Beyaz Fosfor Renk Matrisi
+        // 8. P43 Yeşil / P45 Beyaz Fosfor Renk Matrisi
         if selectedFilter != .normal, let filter = monoFilter {
             let color: CIColor
             switch selectedFilter {
