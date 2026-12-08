@@ -1,5 +1,8 @@
 import SwiftUI
 
+private let reticlePrefKey = "nvg_show_reticle"
+private let reticleInitKey = "nvg_reticle_initialized_v1"
+
 @main
 struct NightVisionApp: App {
     var body: some Scene {
@@ -16,7 +19,15 @@ struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var showHUD = true
     @State private var showSettings = false
-    @State private var showReticle = true
+    @State private var showReticle: Bool = {
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: reticleInitKey) {
+            defaults.set(true, forKey: reticleInitKey)
+            defaults.set(false, forKey: reticlePrefKey)
+            return false
+        }
+        return defaults.bool(forKey: reticlePrefKey)
+    }()
 
     private var targetColor: Color {
         switch camera.selectedFilter {
@@ -287,7 +298,10 @@ struct ContentView: View {
                             }
                         }
 
-                        Button(action: { showReticle.toggle() }) {
+                        Button(action: {
+                            showReticle.toggle()
+                            UserDefaults.standard.set(showReticle, forKey: reticlePrefKey)
+                        }) {
                             Image(systemName: "scope")
                                 .font(.system(size: 12, weight: .bold))
                                 .frame(width: 34, height: 30)
