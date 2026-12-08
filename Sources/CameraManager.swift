@@ -25,7 +25,8 @@ enum CameraLens: String, CaseIterable {
     }
 }
 
-enum PerformanceMode: String {
+enum PerformanceMode: String, CaseIterable {
+    case night = "GECE"
     case turbo60 = "60FPS"
     case eco = "EKO"
 }
@@ -36,20 +37,30 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var minISO: Float = 50
     @Published var maxISO: Float = 2000
 
-    @Published var iso: Float = 400 {
+    @Published var iso: Float = 1200 {
         didSet { updateExposure() }
     }
-    @Published var shutterSpeed: Double = 1.0 / 60.0 {
+    @Published var shutterSpeed: Double = 1.0 / 24.0 {
         didSet { updateExposure() }
     }
-    @Published var shadowLift: Double = 0.25
-    @Published var digitalBoost: Float = 0.0
-    @Published var denoiseStrength: Double = 0.25
+    @Published var shadowLift: Double = 0.65
+    @Published var digitalBoost: Float = 0.4
+    @Published var denoiseStrength: Double = 0.35
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
-    @Published var performanceMode: PerformanceMode = .turbo60
+    @Published var performanceMode: PerformanceMode = .night
     @Published var enableVisionAI: Bool = true
     @Published var autoSync: Bool = true
+
+    // Gizli Fener (Stealth Torch) — %1 (0.01) ile %100 (1.0) arası
+    @Published var torchEnabled: Bool = false {
+        didSet { updateTorch() }
+    }
+    @Published var torchLevel: Float = 0.02 {
+        didSet {
+            if torchEnabled { updateTorch() }
+        }
+    }
 
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -68,6 +79,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }()
 
     private let noiseFilter = CIFilter(name: "CINoiseReduction")
+    private let gammaFilter = CIFilter(name: "CIGammaAdjust")
     private let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust")
     private let exposureFilter = CIFilter(name: "CIExposureAdjust")
     private let contrastFilter = CIFilter(name: "CIColorControls")
@@ -107,20 +119,48 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         setupCamera(lens: lens)
     }
 
-    func togglePerformanceMode() {
-        let nextMode: PerformanceMode = (performanceMode == .turbo60) ? .eco : .turbo60
+    func cyclePerformanceMode() {
+        let all = PerformanceMode.allCases
+        let nextIndex = ((all.firstIndex(of: performanceMode) ?? 0) + 1) % all.count
+        let nextMode = all[nextIndex]
         DispatchQueue.main.async {
             self.performanceMode = nextMode
         }
         applyFrameRate(for: nextMode)
     }
 
+    private func updateTorch() {
+        sessionQueue.async {
+            guard let device = self.captureDevice, device.hasTorch, device.isTorchAvailable else { return }
+            do {
+                try device.lockForConfiguration()
+                if self.torchEnabled {
+                    let level = max(0.01, min(1.0, self.torchLevel))
+                    try device.setTorchModeOn(level: level)
+                } else {
+                    device.torchMode = .off
+                }
+                device.unlockForConfiguration()
+            } catch {
+                print("Fener hatası: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func applyFrameRate(for mode: PerformanceMode) {
         sessionQueue.async {
             guard let device = self.captureDevice else { return }
-            let targetFPS: Double = (mode == .turbo60) ? 60.0 : 24.0
+            let targetFPS: Double
+            switch mode {
+            case .night: targetFPS = 30.0
+            case .turbo60: targetFPS = 60.0
+            case .eco: targetFPS = 24.0
+            }
+
             do {
                 try device.lockForConfiguration()
+
+                // 720p binned (daha fazla ışık toplayan) ve hedef FPS destekli formatı seç
                 let bestFormat = device.formats.first { format in
                     let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
                     let supportsFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
@@ -129,11 +169,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 if let format = bestFormat {
                     device.activeFormat = format
                 }
+
                 let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
                 let clampedFPS = min(targetFPS, maxSupported)
-                let duration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
-                device.activeVideoMinFrameDuration = duration
-                device.activeVideoMaxFrameDuration = duration
+                let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
+
+                // GECE modunda enstantanenin 1/15s'ye inmesine izin ver (2x daha fazla ışık)
+                let maxDuration = (mode == .night) ? CMTime(value: 1, timescale: 15) : minDuration
+                device.activeVideoMinFrameDuration = minDuration
+                device.activeVideoMaxFrameDuration = maxDuration
+
+                // Donanımsal düşük ışık güçlendirmesi
+                if device.isLowLightBoostSupported {
+                    device.automaticallyEnablesLowLightBoostWhenAvailable = true
+                }
 
                 // Merkezdeki nişangaha kalıcı odaklama
                 if device.isFocusPointOfInterestSupported {
@@ -156,6 +205,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     self.iso = max(formatMinISO, min(self.iso, formatMaxISO))
                 }
                 self.updateExposure()
+                self.updateTorch()
             } catch {
                 print("FPS/Fokus ayarlama hatası: \(error.localizedDescription)")
             }
@@ -237,7 +287,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         guard let avgFilter = areaAvgFilter else { return }
 
-        // Sadece merkezdeki nişangah bölgesini (%30 x %30) ölç
+        // Merkezdeki nişangah bölgesini (%30 x %30) ölç
         let w = rawImage.extent.width
         let h = rawImage.extent.height
         let centerRect = CGRect(
@@ -263,18 +313,29 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
 
-        // Parlamayı önleyen dengeli hedef aralığı (0.18 - 0.32)
-        if luma >= 0.18 && luma <= 0.32 {
+        // Dengeli hedef aralığı (0.22 - 0.36)
+        if luma >= 0.22 && luma <= 0.36 {
             return
         }
 
-        let targetLuma = 0.24
-        let safeLuma = max(luma, 0.02)
+        let targetLuma = 0.29
+        let safeLuma = max(luma, 0.015)
         let factor = min(3.5, max(0.25, targetLuma / safeLuma))
 
         let minSh = 1.0 / 4000.0
-        let maxSh = (performanceMode == .turbo60) ? (1.0 / 30.0) : (1.0 / 24.0)
-        let baseSh = (performanceMode == .turbo60) ? (1.0 / 60.0) : (1.0 / 24.0)
+        let maxSh: Double
+        let baseSh: Double
+        switch performanceMode {
+        case .night:
+            maxSh = 1.0 / 15.0
+            baseSh = 1.0 / 30.0
+        case .turbo60:
+            maxSh = 1.0 / 30.0
+            baseSh = 1.0 / 60.0
+        case .eco:
+            maxSh = 1.0 / 24.0
+            baseSh = 1.0 / 24.0
+        }
 
         let currentExposure = Double(iso) * shutterSpeed
         let newExposure = currentExposure * factor
@@ -293,27 +354,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             nextShutter = min(maxSh, newExposure / Double(maxISO))
         }
 
-        // Yapay destekler sadece donanım sınırına yaklaşıldığında ve parlama yapmayacak dozda açılır
         let isoRatio = Double((nextISO - minISO) / max(1.0, maxISO - minISO))
         let nextShadow: Double
         let nextBoost: Float
         let nextDenoise: Double
 
-        if isoRatio < 0.35 {
-            // Normal / Aydınlık: tüm yapay destekler kapalı
+        if isoRatio < 0.30 {
+            // Aydınlık ortam
             nextShadow = 0.0
             nextBoost = 0.0
             nextDenoise = 0.0
-        } else if isoRatio < 0.90 {
-            // Loş ortam: sadece hafif gölge açma, boost kapalı (parlama yapmaz)
-            nextShadow = (isoRatio - 0.35) * 0.55
-            nextBoost = 0.0
-            nextDenoise = isoRatio * 0.35
+        } else if isoRatio < 0.88 {
+            // Loş ortam
+            nextShadow = (isoRatio - 0.30) * 0.85
+            nextBoost = Float((isoRatio - 0.30) * 0.35)
+            nextDenoise = isoRatio * 0.40
         } else {
-            // Çok karanlık ortam: donanım tavan yaptığında devreye girer
-            nextShadow = 0.55
-            nextBoost = luma < 0.10 ? 0.6 : 0.2
-            nextDenoise = 0.50
+            // Karanlık / Gece: donanım tavan yaptığında güçlü gama + gölge açma
+            nextShadow = 0.90
+            nextBoost = luma < 0.12 ? 1.1 : 0.55
+            nextDenoise = 0.55
         }
 
         DispatchQueue.main.async {
@@ -370,42 +430,55 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         runAutoSync(on: image)
 
+        // 1. Tek Kare GPU Denoise
         if denoiseStrength > 0.05, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.08, forKey: "inputNoiseLevel")
-            filter.setValue(0.45, forKey: "inputSharpness")
+            filter.setValue(denoiseStrength * 0.09, forKey: "inputNoiseLevel")
+            filter.setValue(0.50, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
-        // Parlak noktaları (ışıkları) bastırıp sadece gölgeleri açar
+        // 2. Gerçek Gece Görüş Gama Eğrisi (Karanlık detayları patlatmadan kaldırır)
+        if shadowLift > 0.15, let filter = gammaFilter {
+            let gammaPower = max(0.55, 1.0 - (shadowLift * 0.42))
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(gammaPower, forKey: "inputPower")
+            if let out = filter.outputImage { image = out }
+        }
+
+        // 3. Gölge Açma + Parlama Bastırma
         if shadowLift > 0.05, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
-            filter.setValue(0.70, forKey: "inputHighlightAmount")
+            filter.setValue(0.65, forKey: "inputHighlightAmount")
             if let out = filter.outputImage { image = out }
         }
 
+        // 4. Dijital Kazanç (EV Boost)
         if digitalBoost > 0.05, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(digitalBoost, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
+        // 5. NVG Kontrast & Siyah Dengesi
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.10, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 1.08 : 1.22, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 0.0 : -0.03, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
+        // 6. P43 Yeşil / P45 Beyaz Fosfor Renk Matrisi
         if selectedFilter != .normal, let filter = monoFilter {
             let color: CIColor
             switch selectedFilter {
             case .green:
-                color = CIColor(red: 0.15, green: 1.0, blue: 0.25)
+                color = CIColor(red: 0.10, green: 1.0, blue: 0.22)
             case .whitePhosphor:
-                color = CIColor(red: 0.72, green: 0.90, blue: 1.0)
+                color = CIColor(red: 0.65, green: 0.92, blue: 1.0)
             case .red:
-                color = CIColor(red: 1.0, green: 0.08, blue: 0.08)
+                color = CIColor(red: 1.0, green: 0.06, blue: 0.06)
             case .normal:
                 color = CIColor.white
             }
