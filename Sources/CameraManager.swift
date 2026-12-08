@@ -12,22 +12,23 @@ enum NVGFilter: String, CaseIterable {
 }
 
 enum CameraLens: String, CaseIterable {
+    case fusion = "0.5+1x"
     case ultraWide = "0.5x"
     case wide = "1x"
     case telephoto = "2x"
 
     var deviceType: AVCaptureDevice.DeviceType {
         switch self {
+        case .fusion, .wide: return .builtInWideAngleCamera
         case .ultraWide: return .builtInUltraWideCamera
-        case .wide: return .builtInWideAngleCamera
         case .telephoto: return .builtInTelephotoCamera
         }
     }
 }
 
 enum PerformanceMode: String, CaseIterable {
-    case auto = "OTO"
     case night = "GECE"
+    case auto = "OTO"
     case turbo60 = "60FPS"
     case eco = "EKO"
 }
@@ -38,7 +39,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var minISO: Float = 50
     @Published var maxISO: Float = 2000
 
-    @Published var iso: Float = 400 {
+    @Published var iso: Float = 800 {
         didSet { updateExposure() }
     }
     @Published var shutterSpeed: Double = 1.0 / 30.0 {
@@ -47,23 +48,23 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var shadowLift: Double = 0.0
     @Published var digitalBoost: Float = 0.0
     @Published var denoiseStrength: Double = 0.0
+
+    // Varsayılan başlangıç: Yeşil Fosfor, Gece Modu, 1x Lens, Otomatik Fener Açık
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
-    @Published var performanceMode: PerformanceMode = .auto
+    @Published var performanceMode: PerformanceMode = .night
     @Published var enableVisionAI: Bool = true
     @Published var autoExposure: Bool = true
 
-    // OTO modunda aktif çalışan alt profil (true = Gece, false = 60FPS Gündüz)
     private var autoIsNightActive: Bool = true
     private var preferredNightFilter: NVGFilter = .green
 
-    // Odak Kilidi: true = Sonsuz/Hiperfokal (∞), false = Otomatik Odak (AF)
     @Published var infinityFocusLocked: Bool = true {
         didSet { applyFocusMode() }
     }
 
-    // Yapay Zeka Destekli Otomatik Fener (Bantlı kullanım için optimize)
-    @Published var autoTorchEnabled: Bool = false {
+    // Son çare dinamik fener (varsayılan açık, sadece zifiri karanlıkta devreye girer)
+    @Published var autoTorchEnabled: Bool = true {
         didSet {
             if !autoTorchEnabled {
                 torchEnabled = false
@@ -73,14 +74,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var torchEnabled: Bool = false {
         didSet { updateTorch() }
     }
-    @Published var torchLevel: Float = 0.05 {
+    @Published var torchLevel: Float = 0.01 {
         didSet {
             if torchEnabled { updateTorch() }
         }
     }
 
-    private let session = AVCaptureSession()
+    // Çift kamera (0.5+1x Füzyon) destekli oturum
+    private let session: AVCaptureSession = AVCaptureMultiCamSession.isMultiCamSupported
+        ? AVCaptureMultiCamSession()
+        : AVCaptureSession()
+
     private let videoOutput = AVCaptureVideoDataOutput()
+    private let ultraWideOutput = AVCaptureVideoDataOutput()
+
     private let sessionQueue = DispatchQueue(label: "nvg.camera.session")
     private let frameQueue = DispatchQueue(label: "nvg.camera.frames", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "nvg.camera.vision", qos: .utility)
@@ -104,8 +111,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let monoFilter = CIFilter(name: "CIColorMonochrome")
     private let areaAvgFilter = CIFilter(name: "CIAreaAverage")
     private let areaMaxFilter = CIFilter(name: "CIAreaMaximum")
+    private let radialMaskFilter = CIFilter(name: "CIRadialGradient")
+    private let blendMaskFilter = CIFilter(name: "CIBlendWithMask")
 
     private var captureDevice: AVCaptureDevice?
+    private var ultraWideDevice: AVCaptureDevice?
+    private var latestUltraWideImage: CIImage?
+
     private var isProcessingVision = false
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
@@ -120,11 +132,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func checkPermissionsAndSetup() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            setupCamera(lens: .wide)
+            setupCamera(lens: selectedLens)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 if granted {
-                    self.setupCamera(lens: .wide)
+                    self.setupCamera(lens: self.selectedLens)
                 }
             }
         default:
@@ -149,7 +161,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         setupCamera(lens: lens)
     }
 
-    // 4'lü Mod Döngüsü: OTO -> GECE -> 60FPS -> EKO
     func cyclePerformanceMode() {
         let all = PerformanceMode.allCases
         let nextIndex = ((all.firstIndex(of: performanceMode) ?? 0) + 1) % all.count
@@ -216,95 +227,151 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    private func configureDeviceFormat(_ device: AVCaptureDevice, targetFPS: Double, isMultiCam: Bool, allowSlowShutter: Bool) {
+        do {
+            try device.lockForConfiguration()
+
+            let bestFormat = device.formats.first { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                let supportsFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
+                let multiCamOK = !isMultiCam || format.isMultiCamSupported
+                return dims.width == 1280 && dims.height == 720 && supportsFPS && multiCamOK
+            } ?? device.formats.first { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                let multiCamOK = !isMultiCam || format.isMultiCamSupported
+                return dims.width == 1280 && dims.height == 720 && multiCamOK
+            }
+
+            if let format = bestFormat {
+                device.activeFormat = format
+            }
+
+            let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
+            let clampedFPS = min(targetFPS, maxSupported)
+            let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
+            let maxDuration = allowSlowShutter ? CMTime(value: 1, timescale: 15) : minDuration
+            device.activeVideoMinFrameDuration = minDuration
+            device.activeVideoMaxFrameDuration = maxDuration
+
+            if device.isLowLightBoostSupported {
+                device.automaticallyEnablesLowLightBoostWhenAvailable = true
+            }
+
+            device.unlockForConfiguration()
+        } catch {
+            print("Format hatası: \(error.localizedDescription)")
+        }
+    }
+
     private func applyFrameRate(for mode: PerformanceMode) {
         sessionQueue.async {
             guard let device = self.captureDevice else { return }
+            let isMultiCam = (self.session is AVCaptureMultiCamSession)
+            let isFusion = (self.selectedLens == .fusion && isMultiCam)
             let resolved = (mode == .auto) ? (self.autoIsNightActive ? PerformanceMode.night : PerformanceMode.turbo60) : mode
 
             let targetFPS: Double
             switch resolved {
             case .night: targetFPS = 30.0
-            case .turbo60: targetFPS = 60.0
+            case .turbo60: targetFPS = isFusion ? 30.0 : 60.0
             case .eco: targetFPS = 24.0
             case .auto: targetFPS = 30.0
             }
 
-            do {
-                try device.lockForConfiguration()
+            self.configureDeviceFormat(device, targetFPS: targetFPS, isMultiCam: isMultiCam, allowSlowShutter: resolved == .night)
 
-                let bestFormat = device.formats.first { format in
-                    let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                    let supportsFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
-                    return dims.width == 1280 && dims.height == 720 && supportsFPS
-                }
-                if let format = bestFormat {
-                    device.activeFormat = format
-                }
-
-                let maxSupported = device.activeFormat.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
-                let clampedFPS = min(targetFPS, maxSupported)
-                let minDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
-                // GECE modunda enstantane ihtiyaca göre kademeli olarak 1/15s'ye kadar esneyebilir
-                let maxDuration = (resolved == .night) ? CMTime(value: 1, timescale: 15) : minDuration
-                device.activeVideoMinFrameDuration = minDuration
-                device.activeVideoMaxFrameDuration = maxDuration
-
-                if device.isLowLightBoostSupported {
-                    device.automaticallyEnablesLowLightBoostWhenAvailable = true
-                }
-
-                device.unlockForConfiguration()
-
-                let formatMinISO = device.activeFormat.minISO
-                let formatMaxISO = device.activeFormat.maxISO
-                DispatchQueue.main.async {
-                    self.minISO = formatMinISO
-                    self.maxISO = formatMaxISO
-                    self.iso = max(formatMinISO, min(self.iso, formatMaxISO))
-                }
-                self.applyFocusMode()
-                self.updateExposure()
-                self.updateTorch()
-            } catch {
-                print("FPS ayarlama hatası: \(error.localizedDescription)")
+            if isFusion, let uwDevice = self.ultraWideDevice {
+                self.configureDeviceFormat(uwDevice, targetFPS: min(targetFPS, 30.0), isMultiCam: true, allowSlowShutter: resolved == .night)
             }
+
+            let formatMinISO = device.activeFormat.minISO
+            let formatMaxISO = device.activeFormat.maxISO
+            DispatchQueue.main.async {
+                self.minISO = formatMinISO
+                self.maxISO = formatMaxISO
+                self.iso = max(formatMinISO, min(self.iso, formatMaxISO))
+            }
+            self.applyFocusMode()
+            self.updateExposure()
+            self.updateTorch()
         }
     }
 
     private func setupCamera(lens: CameraLens) {
         sessionQueue.async {
             self.session.beginConfiguration()
-            self.session.sessionPreset = .hd1280x720
+
+            let isMultiCam = (self.session is AVCaptureMultiCamSession)
+            if !isMultiCam {
+                self.session.sessionPreset = .hd1280x720
+            }
 
             for existingInput in self.session.inputs {
                 self.session.removeInput(existingInput)
             }
+            for existingOutput in self.session.outputs {
+                self.session.removeOutput(existingOutput)
+            }
 
-            guard let device = AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
+            self.ultraWideDevice = nil
+            self.latestUltraWideImage = nil
+
+            guard let primaryDevice = AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
                     ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  self.session.canAddInput(input) else {
+                  let primaryInput = try? AVCaptureDeviceInput(device: primaryDevice) else {
                 self.session.commitConfiguration()
                 return
             }
 
-            self.captureDevice = device
-            self.session.addInput(input)
+            self.captureDevice = primaryDevice
+            self.videoOutput.setSampleBufferDelegate(self, queue: self.frameQueue)
+            self.videoOutput.alwaysDiscardsLateVideoFrames = true
 
-            if self.session.outputs.isEmpty {
-                self.videoOutput.setSampleBufferDelegate(self, queue: self.frameQueue)
-                self.videoOutput.alwaysDiscardsLateVideoFrames = true
+            if isMultiCam {
+                if self.session.canAddInput(primaryInput) {
+                    self.session.addInputWithNoConnections(primaryInput)
+                }
                 if self.session.canAddOutput(self.videoOutput) {
-                    self.session.addOutput(self.videoOutput)
+                    self.session.addOutputWithNoConnections(self.videoOutput)
                 }
-            }
+                if let port = primaryInput.ports(for: .video, sourceDeviceType: primaryDevice.deviceType, sourceDevicePosition: .back).first {
+                    let conn = AVCaptureConnection(inputPorts: [port], output: self.videoOutput)
+                    if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
+                    if conn.isVideoStabilizationSupported { conn.preferredVideoStabilizationMode = .standard }
+                    if self.session.canAddConnection(conn) {
+                        self.session.addConnection(conn)
+                    }
+                }
 
-            if let connection = self.videoOutput.connection(with: .video) {
-                if connection.isVideoOrientationSupported {
-                    connection.videoOrientation = .portrait
+                // Füzyon (0.5+1x) seçiliyse 0.5x Ultra Geniş kamerayı eşzamanlı bağla
+                if lens == .fusion,
+                   let uwDevice = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
+                   let uwInput = try? AVCaptureDeviceInput(device: uwDevice) {
+                    self.ultraWideDevice = uwDevice
+                    self.ultraWideOutput.setSampleBufferDelegate(self, queue: self.frameQueue)
+                    self.ultraWideOutput.alwaysDiscardsLateVideoFrames = true
+
+                    if self.session.canAddInput(uwInput) {
+                        self.session.addInputWithNoConnections(uwInput)
+                    }
+                    if self.session.canAddOutput(self.ultraWideOutput) {
+                        self.session.addOutputWithNoConnections(self.ultraWideOutput)
+                    }
+                    if let uwPort = uwInput.ports(for: .video, sourceDeviceType: .builtInUltraWideCamera, sourceDevicePosition: .back).first {
+                        let uwConn = AVCaptureConnection(inputPorts: [uwPort], output: self.ultraWideOutput)
+                        if uwConn.isVideoOrientationSupported { uwConn.videoOrientation = .portrait }
+                        if uwConn.isVideoStabilizationSupported { uwConn.preferredVideoStabilizationMode = .standard }
+                        if self.session.canAddConnection(uwConn) {
+                            self.session.addConnection(uwConn)
+                        }
+                    }
                 }
-                if connection.isVideoStabilizationSupported {
-                    connection.preferredVideoStabilizationMode = .standard
+            } else {
+                if self.session.canAddInput(primaryInput) { self.session.addInput(primaryInput) }
+                if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
+                if let conn = self.videoOutput.connection(with: .video) {
+                    if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
+                    if conn.isVideoStabilizationSupported { conn.preferredVideoStabilizationMode = .standard }
                 }
             }
 
@@ -363,12 +430,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
 
-        // 1. Sahne Analizi: Ortalama parlaklık + En parlak nokta (patlama riski)
         let avgLuma = measureLuma(filter: areaAvgFilter, image: rawImage)
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
         let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.72) / 0.28))
 
-        // Parlak ışık kaynağı varsa highlight bastırmasını ara değerlerle güçlendir
         currentHighlightCompression = torchEnabled ? 0.35 : (0.72 - highlightRisk * 0.32)
 
         let targetLuma = 0.22
@@ -378,7 +443,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        // 2. Sadece OTO modundaysa Gündüz (60FPS+NORMAL) <-> Gece (GECE+Fosfor) geçişi yap
+        // OTO modunda Gündüz <-> Gece geçişi
         if performanceMode == .auto && now - lastModeSwitchTime >= 1.0 {
             let dayThreshold = Double(minISO + (maxISO - minISO) * 0.28) * (1.0 / 60.0)
             let nightThreshold = Double(minISO + (maxISO - minISO) * 0.45) * (1.0 / 30.0)
@@ -406,33 +471,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let resolvedMode = effectiveMode()
 
-        // 3. Bantlı Otomatik Gizli Fener (Sadece zifiri karanlıkta açılır)
-        if autoTorchEnabled && resolvedMode != .turbo60 {
-            let isMaxedOut = iso >= maxISO * 0.92
-            if !torchEnabled {
-                if isMaxedOut && avgLuma < 0.10 {
-                    DispatchQueue.main.async {
-                        self.torchLevel = 0.05
-                        self.torchEnabled = true
-                    }
-                }
-            } else {
-                if avgLuma > 0.32 || iso < maxISO * 0.68 {
-                    if torchLevel > 0.06 {
-                        let nextLevel = max(0.03, torchLevel - 0.04)
-                        DispatchQueue.main.async { self.torchLevel = nextLevel }
-                    } else {
-                        DispatchQueue.main.async { self.torchEnabled = false }
-                    }
-                } else if isMaxedOut && avgLuma < 0.09 && torchLevel < 0.45 {
-                    let nextLevel = min(0.45, torchLevel + 0.04)
-                    DispatchQueue.main.async { self.torchLevel = nextLevel }
-                }
-            }
-        }
-
-        // 4. Gereksiz Enstantane Korumalı Pozlama Dağılımı
-        // Önce ISO yükselir; enstantane ancak ISO %95'i geçince kademeli yavaşlar
         let minSh = 1.0 / 4000.0
         let baseSh: Double
         let maxSh: Double
@@ -451,6 +489,35 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
+        // SON ÇARE DİNAMİK FENER: Ortama göre sürekli artıp azalır, ışık yeterliyse anında kapanır
+        if autoTorchEnabled && resolvedMode != .turbo60 {
+            let isSensorMaxed = (iso >= maxISO * 0.96) && (shutterSpeed >= maxSh * 0.90)
+            if !torchEnabled {
+                if isSensorMaxed && avgLuma < 0.06 {
+                    DispatchQueue.main.async {
+                        self.torchLevel = 0.01
+                        self.torchEnabled = true
+                    }
+                }
+            } else {
+                if avgLuma > 0.20 || iso < maxISO * 0.85 {
+                    DispatchQueue.main.async { self.torchEnabled = false }
+                } else {
+                    let lumaError = 0.11 - avgLuma
+                    if abs(lumaError) > 0.015 {
+                        let step = Float(lumaError * 0.25)
+                        let nextLevel = max(0.01, min(0.25, torchLevel + step))
+
+                        if nextLevel <= 0.012 && avgLuma > 0.13 {
+                            DispatchQueue.main.async { self.torchEnabled = false }
+                        } else {
+                            DispatchQueue.main.async { self.torchLevel = nextLevel }
+                        }
+                    }
+                }
+            }
+        }
+
         var targetISO = minISO
         var targetShutter = minSh
 
@@ -458,17 +525,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             targetISO = minISO
             targetShutter = max(minSh, min(baseSh, desiredExposure / Double(minISO)))
         } else if desiredExposure <= Double(maxISO) * baseSh {
-            // Işık orta/loş -> Enstantane sabit akıcı (1/30s veya 1/60s), sadece ISO ara değer alır
             targetShutter = baseSh
             targetISO = Float(max(Double(minISO), min(Double(maxISO), desiredExposure / baseSh)))
         } else {
-            // ISO tavana vurdu -> Enstantane sadece gerektiği kadar (kademeli ara değerlerle) yavaşlar
             targetISO = maxISO
             targetShutter = min(maxSh, desiredExposure / Double(maxISO))
         }
 
-        // 5. Sürekli Ara Değerler (Darkness Score 0.0 -> 1.0)
-        // Keskin sıçrama yok; sahne karardıkça ayarlar orantısal olarak yükselir
         let isoNorm = Double((targetISO - minISO) / max(1.0, maxISO - minISO))
         let shutterExtra = max(0.0, (targetShutter - baseSh) / max(0.0001, maxSh - baseSh))
         let darknessScore = max(0.0, min(1.0, (isoNorm * 0.72) + (shutterExtra * 0.28)))
@@ -482,18 +545,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             targetDenoise = 0.0
             targetBoost = 0.0
         } else {
-            // 0.20'den itibaren yumuşak ve sürekli ara değerler (%12, %37, %64 gibi)
             let activeDark = max(0.0, min(1.0, (darknessScore - 0.20) / 0.80))
             targetShadow = min(1.0, activeDark * 1.05)
             targetDenoise = min(0.65, activeDark * 0.65)
 
-            // Boost sadece gerçekten karanlıkta (activeDark > 0.45) ve patlama riski düşükse devreye girer
             let boostBase = max(0.0, (activeDark - 0.45) / 0.55)
             let safeBoost = boostBase * (1.0 - highlightRisk * 0.45)
             targetBoost = Float(min(1.6, safeBoost * 1.6))
         }
 
-        // Yumuşak ama hızlı geçiş (titreme yapmaz, ara değerleri korur)
         let alpha: Double = 0.40
         let alphaF: Float = 0.40
 
@@ -504,6 +564,33 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * alphaF
             self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * alpha
         }
+    }
+
+    private func compositeFusion(wideImage: CIImage, ultraWideImage: CIImage) -> CIImage {
+        let extent = ultraWideImage.extent
+        let scaledWide = wideImage
+            .transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+            .transformed(by: CGAffineTransform(translationX: extent.width * 0.25, y: extent.height * 0.25))
+
+        guard let maskGen = radialMaskFilter, let blender = blendMaskFilter else {
+            return scaledWide.composited(over: ultraWideImage)
+        }
+
+        maskGen.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: "inputCenter")
+        maskGen.setValue(extent.width * 0.19, forKey: "inputRadius0")
+        maskGen.setValue(extent.width * 0.25, forKey: "inputRadius1")
+        maskGen.setValue(CIColor.white, forKey: "inputColor0")
+        maskGen.setValue(CIColor.black, forKey: "inputColor1")
+
+        guard let mask = maskGen.outputImage?.cropped(to: extent) else {
+            return scaledWide.composited(over: ultraWideImage)
+        }
+
+        blender.setValue(scaledWide, forKey: kCIInputImageKey)
+        blender.setValue(ultraWideImage, forKey: kCIInputBackgroundImageKey)
+        blender.setValue(mask, forKey: kCIInputMaskImageKey)
+
+        return blender.outputImage?.cropped(to: extent) ?? scaledWide.composited(over: ultraWideImage)
     }
 
     private func runHumanDetection(on enhancedImage: CIImage) {
@@ -544,10 +631,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        if output == ultraWideOutput {
+            latestUltraWideImage = CIImage(cvPixelBuffer: pixelBuffer)
+            return
+        }
+
         var image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent
 
         runSmartSceneAnalysis(on: image)
+
+        if selectedLens == .fusion, let uwImage = latestUltraWideImage {
+            image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
+        }
 
         // 1. Tek Kare GPU Denoise
         if denoiseStrength > 0.03, let filter = noiseFilter {
