@@ -132,20 +132,18 @@ struct ContentView: View {
                         Spacer()
 
                         HStack(spacing: 4) {
-                            // Kademeli Gizli Fener (Kapalı -> %1 -> %5 -> %20)
-                            Button(action: { camera.cycleTorch() }) {
+                            // Yapay Zeka Otomatik Fener Anahtarı (A-FNR)
+                            Button(action: { camera.autoTorchEnabled.toggle() }) {
                                 HStack(spacing: 2) {
                                     Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
                                         .font(.system(size: 10, weight: .bold))
-                                    if camera.torchEnabled {
-                                        Text("\(Int(round(camera.torchLevel * 100)))%")
-                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                    }
+                                    Text(camera.torchEnabled ? "\(Int(round(camera.torchLevel * 100)))%" : "A")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                                 }
                                 .padding(.horizontal, 5)
                                 .frame(height: 26)
-                                .background(camera.torchEnabled ? Color.yellow : Color.black.opacity(0.55))
-                                .foregroundColor(camera.torchEnabled ? .black : hudAccent)
+                                .background(camera.torchEnabled ? Color.yellow : (camera.autoTorchEnabled ? hudAccent.opacity(0.85) : Color.black.opacity(0.55)))
+                                .foregroundColor((camera.torchEnabled || camera.autoTorchEnabled) ? .black : hudAccent)
                                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(hudAccent.opacity(0.45), lineWidth: 1))
                                 .cornerRadius(6)
                             }
@@ -191,7 +189,7 @@ struct ContentView: View {
                         VStack(spacing: 7) {
                             SliderRow(
                                 title: "FENER",
-                                valueText: camera.torchEnabled ? "%\(Int(round(camera.torchLevel * 100)))" : "KAPALI",
+                                valueText: camera.torchEnabled ? "%\(Int(round(camera.torchLevel * 100)))" : (camera.autoTorchEnabled ? "BEKLİYOR" : "KAPALI"),
                                 value: $camera.torchLevel,
                                 range: 0.01...1.0,
                                 accent: camera.torchEnabled ? .yellow : hudAccent
@@ -364,7 +362,7 @@ struct SliderRow: View {
             Text(valueText)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundColor(accent)
-                .frame(width: 48, alignment: .trailing)
+                .frame(width: 56, alignment: .trailing)
         }
     }
 }
@@ -387,7 +385,7 @@ struct SliderRowDouble: View {
             Text(valueText)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundColor(accent)
-                .frame(width: 48, alignment: .trailing)
+                .frame(width: 56, alignment: .trailing)
         }
     }
 }
