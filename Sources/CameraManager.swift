@@ -49,11 +49,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var digitalBoost: Float = 0.0
     @Published var denoiseStrength: Double = 0.0
 
-    // Otomatik Gizlilik (Ekran Karartma): Varsayılan açık
     @Published var stealthDim: Double = 0.0
     @Published var autoStealthDim: Bool = true
 
-    // Varsayılan başlangıç: OTO Mod, Yeşil Fosfor, 1x Lens, Oto Fener Açık
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
     @Published var performanceMode: PerformanceMode = .auto
@@ -127,6 +125,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
     private var lastModeSwitchTime: TimeInterval = 0
+    private var smoothedNormalizedExposure: Double = 0.025
     private var currentHighlightCompression: Double = 0.65
 
     override init() {
@@ -440,7 +439,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func runSmartSceneAnalysis(on rawImage: CIImage) {
         let now = CACurrentMediaTime()
         let activeMode = effectiveMode()
-        // Hızlı parlaklık tepkisi için analiz aralığı düşürüldü
         let interval = (activeMode == .eco) ? 0.16 : 0.07
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
@@ -453,18 +451,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let targetLuma = 0.22
         let safeLuma = max(avgLuma, 0.012)
-        // Ortam değişikliklerinde hızlı geçiş için çarpan aralığı genişletildi
         let factor = min(2.4, max(0.40, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        // OTO modunda Aydınlık (0.5x + NORMAL + 60FPS) <-> Karanlık (Gece Lensi + Fosfor + GECE) geçişi
-        if performanceMode == .auto && now - lastModeSwitchTime >= 0.7 {
-            let dayThreshold = Double(minISO + (maxISO - minISO) * 0.28) * (1.0 / 60.0)
-            let nightThreshold = Double(minISO + (maxISO - minISO) * 0.45) * (1.0 / 30.0)
+        // Lens diyafram farkını dengele (0.5x f/2.4 olduğu için 1x f/1.8'e göre ~1.8x daha fazla pozlama ister)
+        let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.8 : 1.0
+        let normalizedExposure = desiredExposure / lensApertureFactor
+        smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
 
-            if desiredExposure < dayThreshold && autoIsNightActive {
+        // OTO modunda kararlı Gündüz (0.5x + NORMAL + 60FPS) <-> Gece (Gece Lensi + Fosfor + GECE) geçişi
+        if performanceMode == .auto && now - lastModeSwitchTime >= 1.8 {
+            // 0.008 = ~ISO 240 @ 1/30s (Aydınlık) | 0.025 = ~ISO 750 @ 1/30s (Karanlık)
+            if smoothedNormalizedExposure < 0.008 && autoIsNightActive {
                 autoIsNightActive = false
                 lastModeSwitchTime = now
                 DispatchQueue.main.async {
@@ -478,7 +478,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 } else {
                     applyFrameRate(for: .auto)
                 }
-            } else if desiredExposure > nightThreshold && !autoIsNightActive {
+            } else if smoothedNormalizedExposure > 0.025 && !autoIsNightActive {
                 autoIsNightActive = true
                 lastModeSwitchTime = now
                 let nightFilter = preferredNightFilter
@@ -543,7 +543,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        // Ölü bölge (deadzone)
         if avgLuma >= 0.19 && avgLuma <= 0.26 {
             return
         }
@@ -584,10 +583,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             targetBoost = Float(min(1.6, safeBoost * 1.6))
         }
 
-        // Otomatik Gizlilik: Aydınlıkta %0, zifiri karanlıkta %60 ekran karartma
         let targetStealth = max(0.0, min(0.60, (darknessScore - 0.15) * 0.72))
 
-        // Hızlı ve akıcı parlaklık geçiş katsayıları
         let alphaISO: Float = 0.55
         let alphaShutter: Double = 0.45
         let alphaFilter: Double = 0.50
@@ -605,17 +602,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    // Genişletilmiş (%82) ve yumuşak kenarlı merkez dikdörtgen maskesi
+    // Birebir optik 1x alanına (%50 x %50) tam oturan, keskin sınırlı hafif yumuşatılmış dikdörtgen maske
     private func getRectMask(for extent: CGRect) -> CIImage {
         if let mask = cachedRectMask, cachedMaskExtent == extent {
             return mask
         }
 
         let innerRect = CGRect(
-            x: extent.width * 0.09,
-            y: extent.height * 0.09,
-            width: extent.width * 0.82,
-            height: extent.height * 0.82
+            x: extent.width * 0.255,
+            y: extent.height * 0.255,
+            width: extent.width * 0.49,
+            height: extent.height * 0.49
         )
         let whiteBox = CIImage(color: .white).cropped(to: innerRect)
         let blackBg = CIImage(color: .black).cropped(to: extent)
@@ -623,7 +620,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let blurred = composed
             .clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 12.0])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
             .cropped(to: extent)
 
         cachedRectMask = blurred
@@ -633,7 +630,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func compositeFusion(wideImage: CIImage, ultraWideImage: CIImage) -> CIImage {
         let extent = ultraWideImage.extent
-        let scale: CGFloat = 0.84
+        // 1x, optik olarak 0.5x'in tam %50'sidir -> Birebir ölçekli birleştirme (1x bittiği yerde 0.5x başlar)
+        let scale: CGFloat = 0.50
         let offset = (1.0 - scale) / 2.0
         let scaledWide = wideImage
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
