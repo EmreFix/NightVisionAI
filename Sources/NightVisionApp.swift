@@ -132,7 +132,7 @@ struct ContentView: View {
                         Spacer()
 
                         HStack(spacing: 4) {
-                            // Yapay Zeka Otomatik Fener Anahtarı (A-FNR)
+                            // Otomatik Fener Anahtarı
                             Button(action: { camera.autoTorchEnabled.toggle() }) {
                                 HStack(spacing: 2) {
                                     Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
@@ -207,7 +207,7 @@ struct ContentView: View {
                                 title: "ENSTANTANE",
                                 valueText: "1/\(Int(round(1.0 / camera.shutterSpeed)))s",
                                 value: $camera.shutterSpeed,
-                                range: (1.0 / 4000.0)...(1.0 / 15.0),
+                                range: (1.0 / 4000.0)...(1.0 / 12.0),
                                 accent: hudAccent
                             )
 
@@ -281,7 +281,7 @@ struct ContentView: View {
                     // Alt Filtre & Ayarlar Barı
                     HStack(spacing: 6) {
                         ForEach(NVGFilter.allCases, id: \.self) { filter in
-                            Button(action: { camera.selectedFilter = filter }) {
+                            Button(action: { camera.selectFilter(filter) }) {
                                 Text(filter.rawValue)
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .frame(maxWidth: .infinity)
