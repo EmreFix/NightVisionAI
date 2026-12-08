@@ -6,7 +6,7 @@ import Vision
 
 enum NVGFilter: String, CaseIterable {
     case green = "YEŞİL"
-    case whitePhosphor = "FOSFOR"
+    case whitePhosphor = "BEYAZ"
     case red = "KIRMIZI"
     case normal = "NORMAL"
 }
@@ -33,37 +33,78 @@ enum PerformanceMode: String, CaseIterable {
     case eco = "EKO"
 }
 
+private enum PrefKeys {
+    static let initialized = "nvg_prefs_initialized_v1"
+    static let filter = "nvg_selected_filter"
+    static let lens = "nvg_selected_lens"
+    static let perfMode = "nvg_perf_mode"
+    static let visionAI = "nvg_vision_ai"
+    static let autoExp = "nvg_auto_exp"
+    static let focusLocked = "nvg_focus_locked"
+    static let autoTorch = "nvg_auto_torch"
+    static let stealthDim = "nvg_stealth_dim"
+    static let autoStealth = "nvg_auto_stealth"
+    static let reticle = "nvg_show_reticle"
+    static let iso = "nvg_iso"
+    static let shutter = "nvg_shutter"
+}
+
 class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var currentFrame: CGImage?
     @Published var detectedHumans: [CGRect] = []
-    @Published var minISO: Float = 50
+    @Published var minISO: Float = 45
     @Published var maxISO: Float = 2000
 
-    @Published var iso: Float = 800 {
-        didSet { updateExposure() }
+    private var isRestoringState = false
+
+    @Published var iso: Float = 45 {
+        didSet {
+            updateExposure()
+            persistState()
+        }
     }
     @Published var shutterSpeed: Double = 1.0 / 30.0 {
-        didSet { updateExposure() }
+        didSet {
+            updateExposure()
+            persistState()
+        }
     }
     @Published var shadowLift: Double = 0.0
     @Published var digitalBoost: Float = 0.0
     @Published var denoiseStrength: Double = 0.0
 
-    @Published var stealthDim: Double = 0.0
-    @Published var autoStealthDim: Bool = true
+    @Published var stealthDim: Double = 0.0 {
+        didSet { persistState() }
+    }
+    @Published var autoStealthDim: Bool = true {
+        didSet { persistState() }
+    }
 
-    @Published var selectedFilter: NVGFilter = .green
-    @Published var selectedLens: CameraLens = .wide
-    @Published var performanceMode: PerformanceMode = .auto
-    @Published var enableVisionAI: Bool = true
-    @Published var autoExposure: Bool = true
+    @Published var selectedFilter: NVGFilter = .green {
+        didSet { persistState() }
+    }
+    @Published var selectedLens: CameraLens = .fusion {
+        didSet { persistState() }
+    }
+    @Published var performanceMode: PerformanceMode = .auto {
+        didSet { persistState() }
+    }
+    @Published var enableVisionAI: Bool = true {
+        didSet { persistState() }
+    }
+    @Published var autoExposure: Bool = true {
+        didSet { persistState() }
+    }
 
     private var autoIsNightActive: Bool = false
     private var preferredNightFilter: NVGFilter = .green
-    private var preferredNightLens: CameraLens = .wide
+    private var preferredNightLens: CameraLens = .fusion
 
     @Published var infinityFocusLocked: Bool = false {
-        didSet { applyFocusMode() }
+        didSet {
+            applyFocusMode()
+            persistState()
+        }
     }
 
     @Published var autoTorchEnabled: Bool = true {
@@ -71,6 +112,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if !autoTorchEnabled {
                 torchEnabled = false
             }
+            persistState()
         }
     }
     @Published var torchEnabled: Bool = false {
@@ -130,7 +172,95 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     override init() {
         super.init()
+        loadInitialOrSavedState()
         checkPermissionsAndSetup()
+    }
+
+    private func loadInitialOrSavedState() {
+        let defaults = UserDefaults.standard
+        isRestoringState = true
+        defer { isRestoringState = false }
+
+        if !defaults.bool(forKey: PrefKeys.initialized) {
+            selectedFilter = .green
+            selectedLens = .fusion
+            performanceMode = .auto
+            enableVisionAI = true
+            autoExposure = true
+            infinityFocusLocked = false
+            autoTorchEnabled = true
+            stealthDim = 0.0
+            autoStealthDim = true
+            iso = 45.0
+            shutterSpeed = 1.0 / 30.0
+            preferredNightFilter = .green
+            preferredNightLens = .fusion
+            defaults.set(true, forKey: PrefKeys.initialized)
+            persistState()
+            return
+        }
+
+        if let rawFilter = defaults.string(forKey: PrefKeys.filter),
+           let filter = NVGFilter(rawValue: rawFilter) {
+            selectedFilter = filter
+            if filter != .normal {
+                preferredNightFilter = filter
+            }
+        }
+        if let rawLens = defaults.string(forKey: PrefKeys.lens),
+           let lens = CameraLens(rawValue: rawLens) {
+            selectedLens = lens
+            if lens != .ultraWide {
+                preferredNightLens = lens
+            }
+        }
+        if let rawMode = defaults.string(forKey: PrefKeys.perfMode),
+           let mode = PerformanceMode(rawValue: rawMode) {
+            performanceMode = mode
+        }
+        if defaults.object(forKey: PrefKeys.visionAI) != nil {
+            enableVisionAI = defaults.bool(forKey: PrefKeys.visionAI)
+        }
+        if defaults.object(forKey: PrefKeys.autoExp) != nil {
+            autoExposure = defaults.bool(forKey: PrefKeys.autoExp)
+        }
+        if defaults.object(forKey: PrefKeys.focusLocked) != nil {
+            infinityFocusLocked = defaults.bool(forKey: PrefKeys.focusLocked)
+        }
+        if defaults.object(forKey: PrefKeys.autoTorch) != nil {
+            autoTorchEnabled = defaults.bool(forKey: PrefKeys.autoTorch)
+        }
+        if defaults.object(forKey: PrefKeys.stealthDim) != nil {
+            stealthDim = defaults.double(forKey: PrefKeys.stealthDim)
+        }
+        if defaults.object(forKey: PrefKeys.autoStealth) != nil {
+            autoStealthDim = defaults.bool(forKey: PrefKeys.autoStealth)
+        }
+        if defaults.object(forKey: PrefKeys.iso) != nil {
+            let savedISO = defaults.float(forKey: PrefKeys.iso)
+            if savedISO > 0 { iso = savedISO }
+        }
+        if defaults.object(forKey: PrefKeys.shutter) != nil {
+            let savedShutter = defaults.double(forKey: PrefKeys.shutter)
+            if savedShutter > 0 { shutterSpeed = savedShutter }
+        }
+    }
+
+    func persistState() {
+        guard !isRestoringState else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: PrefKeys.initialized)
+        defaults.set(selectedFilter.rawValue, forKey: PrefKeys.filter)
+        defaults.set(selectedLens.rawValue, forKey: PrefKeys.lens)
+        defaults.set(performanceMode.rawValue, forKey: PrefKeys.perfMode)
+        defaults.set(enableVisionAI, forKey: PrefKeys.visionAI)
+        defaults.set(autoExposure, forKey: PrefKeys.autoExp)
+        defaults.set(infinityFocusLocked, forKey: PrefKeys.focusLocked)
+        defaults.set(autoTorchEnabled, forKey: PrefKeys.autoTorch)
+        defaults.set(stealthDim, forKey: PrefKeys.stealthDim)
+        defaults.set(autoStealthDim, forKey: PrefKeys.autoStealth)
+        defaults.set(iso, forKey: PrefKeys.iso)
+        defaults.set(shutterSpeed, forKey: PrefKeys.shutter)
     }
 
     private func checkPermissionsAndSetup() {
