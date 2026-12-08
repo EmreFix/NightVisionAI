@@ -168,7 +168,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var smoothedLuma: Double = 0.20
     private var lastTorchToggleTime: TimeInterval = 0
     private var lastTorchAdjustTime: TimeInterval = 0
-    private var currentHighlightCompression: Double = 0.65
+    private var currentHighlightCompression: Double = 0.55
 
     override init() {
         super.init()
@@ -530,7 +530,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.applyExposureToDevice(device, iso: self.iso, shutter: self.shutterSpeed)
             }
             if let uwDevice = self.ultraWideDevice {
-                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.22)
+                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.28)
                 self.applyExposureToDevice(uwDevice, iso: uwISO, shutter: self.shutterSpeed)
             }
         }
@@ -565,13 +565,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         smoothedLuma = smoothedLuma * 0.80 + avgLuma * 0.20
 
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
-        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.78) / 0.22))
+        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.82) / 0.18))
 
-        currentHighlightCompression = torchEnabled ? 0.30 : (0.68 - highlightRisk * 0.28)
+        currentHighlightCompression = torchEnabled ? 0.35 : (0.58 - highlightRisk * 0.23)
 
-        let targetLuma = 0.23
-        let safeLuma = max(avgLuma, 0.012)
-        let factor = min(2.0, max(0.50, targetLuma / safeLuma))
+        let targetLuma = 0.26
+        let safeLuma = max(avgLuma, 0.010)
+        let factor = min(2.35, max(0.55, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
@@ -632,7 +632,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.20 && avgLuma <= 0.27 {
+        if avgLuma >= 0.23 && avgLuma <= 0.29 {
             return
         }
 
@@ -659,17 +659,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetBoost: Float
 
         if resolvedMode == .turbo60 && darknessScore < 0.25 {
-            targetShadow = 0.08
+            targetShadow = 0.12
             targetDenoise = 0.0
-            targetBoost = 0.08
+            targetBoost = 0.12
         } else {
-            let activeDark = max(0.0, min(1.0, (darknessScore - 0.10) / 0.90))
-            targetShadow = min(0.85, 0.12 + activeDark * 0.73 * (1.0 - highlightRisk * 0.35))
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.08) / 0.92))
+            targetShadow = min(0.95, 0.18 + activeDark * 0.77 * (1.0 - highlightRisk * 0.25))
             targetDenoise = min(0.35, activeDark * 0.35)
 
-            let boostBase = max(0.0, min(1.0, (activeDark - 0.15) / 0.85))
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.10) / 0.90))
             let safeBoost = boostBase * (1.0 - highlightRisk * 0.45)
-            targetBoost = Float(min(1.55, 0.08 + safeBoost * 1.47))
+            targetBoost = Float(min(1.45, 0.12 + safeBoost * 1.33))
         }
 
         let targetStealth: Double
@@ -828,7 +828,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.65, let filter = shadowFilter {
+        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.58, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
             filter.setValue(currentHighlightCompression, forKey: "inputHighlightAmount")
@@ -837,7 +837,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if digitalBoost > 0.02, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 0.72, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * 0.65, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
@@ -853,7 +853,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(selectedFilter == .normal ? 1.04 : 1.15, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : 0.01, forKey: kCIInputBrightnessKey)
+            filter.setValue(0.0, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
