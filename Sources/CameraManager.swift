@@ -27,8 +27,8 @@ enum CameraLens: String, CaseIterable {
 }
 
 enum PerformanceMode: String, CaseIterable {
-    case night = "GECE"
     case auto = "OTO"
+    case night = "GECE"
     case turbo60 = "60FPS"
     case eco = "EKO"
 }
@@ -49,14 +49,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var digitalBoost: Float = 0.0
     @Published var denoiseStrength: Double = 0.0
 
+    // Otomatik Gizlilik (Ekran Karartma): Varsayılan açık
+    @Published var stealthDim: Double = 0.0
+    @Published var autoStealthDim: Bool = true
+
+    // Varsayılan başlangıç: OTO Mod, Yeşil Fosfor, 1x Lens, Oto Fener Açık
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
-    @Published var performanceMode: PerformanceMode = .night
+    @Published var performanceMode: PerformanceMode = .auto
     @Published var enableVisionAI: Bool = true
     @Published var autoExposure: Bool = true
 
     private var autoIsNightActive: Bool = true
     private var preferredNightFilter: NVGFilter = .green
+    private var preferredNightLens: CameraLens = .wide
 
     @Published var infinityFocusLocked: Bool = true {
         didSet { applyFocusMode() }
@@ -152,8 +158,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    func switchLens(to lens: CameraLens) {
+    func switchLens(to lens: CameraLens, userInitiated: Bool = true) {
         guard lens != selectedLens else { return }
+        if userInitiated && lens != .ultraWide {
+            preferredNightLens = lens
+        }
         DispatchQueue.main.async {
             self.selectedLens = lens
         }
@@ -403,7 +412,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let device = self.captureDevice {
                 self.applyExposureToDevice(device, iso: self.iso, shutter: self.shutterSpeed)
             }
-            // Füzyon modunda çevredeki 0.5x kamerayı da eşzamanlı aydınlat (f/2.4 farkını kapatmak için ISO'yu biraz daha yüksek tut)
             if let uwDevice = self.ultraWideDevice {
                 let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.4)
                 self.applyExposureToDevice(uwDevice, iso: uwISO, shutter: self.shutterSpeed)
@@ -432,7 +440,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func runSmartSceneAnalysis(on rawImage: CIImage) {
         let now = CACurrentMediaTime()
         let activeMode = effectiveMode()
-        let interval = (activeMode == .eco) ? 0.22 : 0.12
+        // Hızlı parlaklık tepkisi için analiz aralığı düşürüldü
+        let interval = (activeMode == .eco) ? 0.16 : 0.07
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
 
@@ -444,12 +453,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let targetLuma = 0.22
         let safeLuma = max(avgLuma, 0.012)
-        let factor = min(2.8, max(0.30, targetLuma / safeLuma))
+        // Ortam değişikliklerinde hızlı geçiş için çarpan aralığı genişletildi
+        let factor = min(2.4, max(0.40, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        if performanceMode == .auto && now - lastModeSwitchTime >= 1.0 {
+        // OTO modunda Aydınlık (0.5x + NORMAL + 60FPS) <-> Karanlık (Gece Lensi + Fosfor + GECE) geçişi
+        if performanceMode == .auto && now - lastModeSwitchTime >= 0.7 {
             let dayThreshold = Double(minISO + (maxISO - minISO) * 0.28) * (1.0 / 60.0)
             let nightThreshold = Double(minISO + (maxISO - minISO) * 0.45) * (1.0 / 30.0)
 
@@ -462,15 +473,24 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                         self.torchEnabled = false
                     }
                 }
-                applyFrameRate(for: .auto)
+                if selectedLens != .ultraWide {
+                    switchLens(to: .ultraWide, userInitiated: false)
+                } else {
+                    applyFrameRate(for: .auto)
+                }
             } else if desiredExposure > nightThreshold && !autoIsNightActive {
                 autoIsNightActive = true
                 lastModeSwitchTime = now
                 let nightFilter = preferredNightFilter
+                let targetNightLens = preferredNightLens
                 DispatchQueue.main.async {
                     self.selectedFilter = nightFilter
                 }
-                applyFrameRate(for: .auto)
+                if selectedLens != targetNightLens {
+                    switchLens(to: targetNightLens, userInitiated: false)
+                } else {
+                    applyFrameRate(for: .auto)
+                }
             }
         }
 
@@ -494,26 +514,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
-        // SON ÇARE DİNAMİK FENER (Max %10 ile kilitli, ortama göre sürekli artıp azalır)
+        // SON ÇARE DİNAMİK FENER (Max %5 ile kilitli, çok kısık ve hassas)
         if autoTorchEnabled && resolvedMode != .turbo60 {
             let isSensorMaxed = (iso >= maxISO * 0.96) && (shutterSpeed >= maxSh * 0.90)
             if !torchEnabled {
-                if isSensorMaxed && avgLuma < 0.055 {
+                if isSensorMaxed && avgLuma < 0.05 {
                     DispatchQueue.main.async {
                         self.torchLevel = 0.01
                         self.torchEnabled = true
                     }
                 }
             } else {
-                if avgLuma > 0.18 || iso < maxISO * 0.85 {
+                if avgLuma > 0.14 || iso < maxISO * 0.88 {
                     DispatchQueue.main.async { self.torchEnabled = false }
                 } else {
-                    let lumaError = 0.095 - avgLuma
-                    if abs(lumaError) > 0.015 {
-                        let step = Float(lumaError * 0.12)
-                        let nextLevel = max(0.01, min(0.10, torchLevel + step))
+                    let lumaError = 0.08 - avgLuma
+                    if abs(lumaError) > 0.012 {
+                        let step = Float(lumaError * 0.08)
+                        let nextLevel = max(0.01, min(0.05, torchLevel + step))
 
-                        if nextLevel <= 0.012 && avgLuma > 0.11 {
+                        if nextLevel <= 0.011 && avgLuma > 0.095 {
                             DispatchQueue.main.async { self.torchEnabled = false }
                         } else {
                             DispatchQueue.main.async { self.torchLevel = nextLevel }
@@ -521,6 +541,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     }
                 }
             }
+        }
+
+        // Ölü bölge (deadzone)
+        if avgLuma >= 0.19 && avgLuma <= 0.26 {
+            return
         }
 
         var targetISO = minISO
@@ -559,29 +584,38 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             targetBoost = Float(min(1.6, safeBoost * 1.6))
         }
 
-        let alpha: Double = 0.40
-        let alphaF: Float = 0.40
+        // Otomatik Gizlilik: Aydınlıkta %0, zifiri karanlıkta %60 ekran karartma
+        let targetStealth = max(0.0, min(0.60, (darknessScore - 0.15) * 0.72))
+
+        // Hızlı ve akıcı parlaklık geçiş katsayıları
+        let alphaISO: Float = 0.55
+        let alphaShutter: Double = 0.45
+        let alphaFilter: Double = 0.50
+        let alphaBoost: Float = 0.50
 
         DispatchQueue.main.async {
-            self.iso = self.iso + (targetISO - self.iso) * alphaF
-            self.shutterSpeed = self.shutterSpeed + (targetShutter - self.shutterSpeed) * alpha
-            self.shadowLift = self.shadowLift + (targetShadow - self.shadowLift) * alpha
-            self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * alphaF
-            self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * alpha
+            self.iso = self.iso + (targetISO - self.iso) * alphaISO
+            self.shutterSpeed = self.shutterSpeed + (targetShutter - self.shutterSpeed) * alphaShutter
+            self.shadowLift = self.shadowLift + (targetShadow - self.shadowLift) * alphaFilter
+            self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * alphaBoost
+            self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * alphaFilter
+            if self.autoStealthDim {
+                self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.35
+            }
         }
     }
 
-    // Yumuşak kenarlı dikdörtgen maske (1x görüntünün tamamını korur)
+    // Genişletilmiş (%82) ve yumuşak kenarlı merkez dikdörtgen maskesi
     private func getRectMask(for extent: CGRect) -> CIImage {
         if let mask = cachedRectMask, cachedMaskExtent == extent {
             return mask
         }
 
         let innerRect = CGRect(
-            x: extent.width * 0.26,
-            y: extent.height * 0.26,
-            width: extent.width * 0.48,
-            height: extent.height * 0.48
+            x: extent.width * 0.09,
+            y: extent.height * 0.09,
+            width: extent.width * 0.82,
+            height: extent.height * 0.82
         )
         let whiteBox = CIImage(color: .white).cropped(to: innerRect)
         let blackBg = CIImage(color: .black).cropped(to: extent)
@@ -589,7 +623,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let blurred = composed
             .clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 16.0])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 12.0])
             .cropped(to: extent)
 
         cachedRectMask = blurred
@@ -599,9 +633,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func compositeFusion(wideImage: CIImage, ultraWideImage: CIImage) -> CIImage {
         let extent = ultraWideImage.extent
+        let scale: CGFloat = 0.84
+        let offset = (1.0 - scale) / 2.0
         let scaledWide = wideImage
-            .transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
-            .transformed(by: CGAffineTransform(translationX: extent.width * 0.25, y: extent.height * 0.25))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: extent.width * offset, y: extent.height * offset))
 
         guard let blender = blendMaskFilter else {
             return scaledWide.composited(over: ultraWideImage)
@@ -667,7 +703,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
         }
 
-        // 1. Tek Kare GPU Denoise
         if denoiseStrength > 0.03, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(denoiseStrength * 0.09, forKey: "inputNoiseLevel")
@@ -675,7 +710,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 2. Sürekli Gama Eğrisi
         if shadowLift > 0.25, let filter = gammaFilter {
             let gammaPower = max(0.55, 1.0 - ((shadowLift - 0.25) * 0.55))
             filter.setValue(image, forKey: kCIInputImageKey)
@@ -683,7 +717,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 3. Gölge Açma + Dinamik Parlama Bastırma
         if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.70, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
@@ -691,14 +724,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 4. Dijital Kazanç (EV Boost)
         if digitalBoost > 0.03, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(digitalBoost, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
-        // 5. Kenar Keskinleştirme
         if let filter = sharpenFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(1.5, forKey: kCIInputRadiusKey)
@@ -706,10 +737,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 6. Aydınlatılmış görüntü üzerinde İnsan Algılama
         runHumanDetection(on: image)
 
-        // 7. NVG Kontrast & Siyah Dengesi
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(selectedFilter == .normal ? 1.04 : 1.18, forKey: kCIInputContrastKey)
@@ -717,7 +746,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 8. Fosfor Renk Matrisi
         if selectedFilter != .normal, let filter = monoFilter {
             let color: CIColor
             switch selectedFilter {
