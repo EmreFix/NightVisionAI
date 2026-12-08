@@ -59,6 +59,26 @@ struct ContentView: View {
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
+
+                        if camera.enableVisionAI {
+                            let imgW = CGFloat(frame.width)
+                            let imgH = CGFloat(frame.height)
+                            let scale = max(geo.size.width / imgW, geo.size.height / imgH)
+                            let renderedW = imgW * scale
+                            let renderedH = imgH * scale
+                            let xOffset = (geo.size.width - renderedW) / 2.0
+                            let yOffset = (geo.size.height - renderedH) / 2.0
+
+                            ForEach(Array(camera.detectedBodyPoints.enumerated()), id: \.offset) { _, pt in
+                                Circle()
+                                    .stroke(targetColor, lineWidth: 2)
+                                    .frame(width: 18, height: 18)
+                                    .position(
+                                        x: xOffset + pt.x * renderedW,
+                                        y: yOffset + (1.0 - pt.y) * renderedH
+                                    )
+                            }
+                        }
                     } else {
                         Text("SİSTEM BAŞLATILIYOR...")
                             .foregroundColor(hudAccent)
@@ -153,6 +173,17 @@ struct ContentView: View {
                     .cornerRadius(12)
                     .padding(.horizontal, 10)
                     .padding(.top, 52)
+
+                    if let feedback = camera.gestureFeedback {
+                        Text(feedback)
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(hudAccent)
+                            .foregroundColor(.black)
+                            .cornerRadius(8)
+                            .padding(.top, 8)
+                    }
 
                     Spacer()
 
