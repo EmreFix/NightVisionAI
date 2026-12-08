@@ -59,37 +59,6 @@ struct ContentView: View {
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
-
-                        if camera.enableVisionAI {
-                            let imgW = CGFloat(frame.width)
-                            let imgH = CGFloat(frame.height)
-                            let scale = max(geo.size.width / imgW, geo.size.height / imgH)
-                            let renderedW = imgW * scale
-                            let renderedH = imgH * scale
-                            let xOffset = (geo.size.width - renderedW) / 2.0
-                            let yOffset = (geo.size.height - renderedH) / 2.0
-
-                            ForEach(Array(camera.detectedHumans.enumerated()), id: \.offset) { _, box in
-                                let rect = CGRect(
-                                    x: xOffset + box.origin.x * renderedW,
-                                    y: yOffset + (1.0 - box.origin.y - box.height) * renderedH,
-                                    width: box.width * renderedW,
-                                    height: box.height * renderedH
-                                )
-                                ZStack(alignment: .topLeading) {
-                                    Rectangle()
-                                        .stroke(targetColor, lineWidth: 2)
-                                    Text("HEDEF")
-                                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(targetColor)
-                                        .foregroundColor(.black)
-                                }
-                                .frame(width: rect.width, height: rect.height)
-                                .position(x: rect.midX, y: rect.midY)
-                            }
-                        }
                     } else {
                         Text("SİSTEM BAŞLATILIYOR...")
                             .foregroundColor(hudAccent)
