@@ -145,6 +145,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }()
 
     private let noiseFilter = CIFilter(name: "CINoiseReduction")
+    private let gammaFilter = CIFilter(name: "CIGammaAdjust")
     private let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust")
     private let exposureFilter = CIFilter(name: "CIExposureAdjust")
     private let sharpenFilter = CIFilter(name: "CIUnsharpMask")
@@ -472,7 +473,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                    let uwDevice = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
                    let uwInput = try? AVCaptureDeviceInput(device: uwDevice) {
                     self.ultraWideDevice = uwDevice
-                    // 0.5x kamera ayrı kuyrukta çalışır -> arka plan asla donmaz
                     self.ultraWideOutput.setSampleBufferDelegate(self, queue: self.ultraWideQueue)
                     self.ultraWideOutput.alwaysDiscardsLateVideoFrames = true
 
@@ -570,9 +570,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         currentHighlightCompression = torchEnabled ? 0.35 : (0.72 - highlightRisk * 0.32)
 
-        let targetLuma = 0.22
+        let targetLuma = 0.24
         let safeLuma = max(avgLuma, 0.012)
-        let factor = min(2.0, max(0.45, targetLuma / safeLuma))
+        let factor = min(2.2, max(0.50, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
@@ -597,7 +597,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
-        // Kararlı Dinamik Fener Kontrolü (%1 - %30)
         if autoTorchEnabled && resolvedMode != .turbo60 {
             let isSensorMaxed = (iso >= maxISO * 0.94) && (shutterSpeed >= maxSh * 0.88)
             let canToggle = (now - lastTorchToggleTime) >= 2.0
@@ -634,7 +633,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.19 && avgLuma <= 0.26 {
+        if avgLuma >= 0.20 && avgLuma <= 0.28 {
             return
         }
 
@@ -660,22 +659,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetDenoise: Double
         let targetBoost: Float
 
-        if resolvedMode == .turbo60 && darknessScore < 0.30 {
-            targetShadow = 0.0
+        if resolvedMode == .turbo60 && darknessScore < 0.25 {
+            targetShadow = 0.12
             targetDenoise = 0.0
-            targetBoost = 0.0
+            targetBoost = 0.15
         } else {
-            let activeDark = max(0.0, min(1.0, (darknessScore - 0.15) / 0.85))
-            targetShadow = min(1.0, activeDark * 1.05)
-            // Hafif ve netliği bozmayan denoise
-            targetDenoise = min(0.40, activeDark * 0.40)
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.10) / 0.90))
+            targetShadow = min(1.0, 0.15 + activeDark * 0.95)
+            targetDenoise = min(0.35, activeDark * 0.35)
 
-            let boostBase = max(0.0, min(1.0, (activeDark - 0.30) / 0.70))
-            let safeBoost = boostBase * (1.0 - highlightRisk * 0.40)
-            targetBoost = Float(min(1.85, safeBoost * 1.85))
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.20) / 0.80))
+            let safeBoost = boostBase * (1.0 - highlightRisk * 0.35)
+            targetBoost = Float(min(2.10, 0.10 + safeBoost * 2.00))
         }
 
-        // Otomatik Gizlilik: Fener açıksa fener şiddetine göre (%5 -> %85, %10 -> %75, %30 -> %60)
         let targetStealth: Double
         if torchEnabled {
             let t = Double(torchLevel)
@@ -765,7 +762,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return blender.outputImage?.cropped(to: extent) ?? scaledWide.composited(over: scaledUW)
     }
 
-    // Hafif ve hızlı insan tespiti (GPU'yu ve FPS'i yormaz)
     private func runHumanDetection(on enhancedImage: CIImage) {
         guard enableVisionAI else {
             if !detectedHumans.isEmpty {
@@ -826,11 +822,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        // Sadece çok karanlıkta hafif denoise (netliği öldürmez)
         if denoiseStrength > 0.18, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(denoiseStrength * 0.035, forKey: "inputNoiseLevel")
             filter.setValue(0.75, forKey: "inputSharpness")
+            if let out = filter.outputImage { image = out }
+        }
+
+        if shadowLift > 0.20, let filter = gammaFilter {
+            let gammaPower = max(0.62, 1.0 - ((shadowLift - 0.20) * 0.45))
+            filter.setValue(image, forKey: kCIInputImageKey)
+            filter.setValue(gammaPower, forKey: "inputPower")
             if let out = filter.outputImage { image = out }
         }
 
@@ -843,11 +845,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if digitalBoost > 0.02, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 0.75, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * 0.85, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
-        // Netliği koruyan keskinleştirme
         if let filter = sharpenFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(1.0, forKey: kCIInputRadiusKey)
@@ -860,7 +861,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(selectedFilter == .normal ? 1.05 : 1.18, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : -0.02, forKey: kCIInputBrightnessKey)
+            filter.setValue(selectedFilter == .normal ? 0.0 : 0.02, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
