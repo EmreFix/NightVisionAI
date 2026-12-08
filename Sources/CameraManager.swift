@@ -19,14 +19,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var iso: Float = 1600 {
         didSet { updateExposure() }
     }
-    @Published var shutterSpeed: Double = 1.0 / 15.0 {
+    @Published var shutterSpeed: Double = 1.0 / 20.0 {
         didSet { updateExposure() }
     }
-    @Published var shadowLift: Double = 0.85
-    @Published var digitalBoost: Float = 0.8
-    @Published var denoiseStrength: Double = 0.35
+    @Published var shadowLift: Double = 0.75
+    @Published var digitalBoost: Float = 0.6
+    @Published var denoiseStrength: Double = 0.45
     @Published var selectedFilter: NVGFilter = .green
     @Published var enableVisionAI: Bool = true
+    @Published var autoSync: Bool = true
 
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -36,8 +37,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var captureDevice: AVCaptureDevice?
-    private var lastRenderedCGImage: CGImage?
     private var isProcessingVision = false
+    private var lastAutoSyncTime: TimeInterval = 0
 
     override init() {
         super.init()
@@ -81,8 +82,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.session.addOutput(self.videoOutput)
             }
 
-            if let connection = self.videoOutput.connection(with: .video), connection.isVideoOrientationSupported {
-                connection.videoOrientation = .portrait
+            // Dikey yön ve düşük gecikmeli donanımsal stabilizasyon
+            if let connection = self.videoOutput.connection(with: .video) {
+                if connection.isVideoOrientationSupported {
+                    connection.videoOrientation = .portrait
+                }
+                if connection.isVideoStabilizationSupported {
+                    connection.preferredVideoStabilizationMode = .standard
+                }
             }
 
             self.session.commitConfiguration()
@@ -93,7 +100,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             DispatchQueue.main.async {
                 self.minISO = formatMinISO
                 self.maxISO = formatMaxISO
-                self.iso = formatMaxISO
+                self.iso = formatMaxISO * 0.85
             }
 
             self.session.startRunning()
@@ -122,103 +129,16 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    private func runHumanDetection(on pixelBuffer: CVPixelBuffer) {
-        guard enableVisionAI else {
-            if !detectedHumans.isEmpty {
-                DispatchQueue.main.async { self.detectedHumans = [] }
-            }
-            return
-        }
-        guard !isProcessingVision else { return }
-        isProcessingVision = true
+    private func runAutoSync(on rawImage: CIImage) {
+        let now = CACurrentMediaTime()
+        guard autoSync, now - lastAutoSyncTime >= 0.3 else { return }
+        lastAutoSyncTime = now
 
-        visionQueue.async {
-            defer { self.isProcessingVision = false }
-            let request = VNDetectHumanRectanglesRequest()
-            request.upperBodyOnly = false
-
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-            do {
-                try handler.perform([request])
-                let boxes = (request.results ?? []).map { $0.boundingBox }
-                DispatchQueue.main.async {
-                    self.detectedHumans = boxes
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.detectedHumans = []
-                }
-            }
-        }
-    }
-
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
-        // 1. Arka planda Apple Vision İnsan Tespiti
-        runHumanDetection(on: pixelBuffer)
-
-        var image = CIImage(cvPixelBuffer: pixelBuffer)
-        let extent = image.extent
-
-        // 2. Akıllı Gölge Açma
-        if shadowLift > 0.05, let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust") {
-            shadowFilter.setValue(image, forKey: kCIInputImageKey)
-            shadowFilter.setValue(shadowLift, forKey: "inputShadowAmount")
-            shadowFilter.setValue(0.85, forKey: "inputHighlightAmount")
-            if let out = shadowFilter.outputImage { image = out }
-        }
-
-        // 3. Ekstra Dijital Işık Artırma (EV Boost)
-        if digitalBoost > 0.05, let exposureFilter = CIFilter(name: "CIExposureAdjust") {
-            exposureFilter.setValue(image, forKey: kCIInputImageKey)
-            exposureFilter.setValue(digitalBoost, forKey: kCIInputEVKey)
-            if let out = exposureFilter.outputImage { image = out }
-        }
-
-        // 4. Kontrast Artırma
-        if let contrastFilter = CIFilter(name: "CIColorControls") {
-            contrastFilter.setValue(image, forKey: kCIInputImageKey)
-            contrastFilter.setValue(1.15, forKey: kCIInputContrastKey)
-            if let out = contrastFilter.outputImage { image = out }
-        }
-
-        // 5. Gece Görüş Renk Filtresi
-        if selectedFilter != .normal, let monoFilter = CIFilter(name: "CIColorMonochrome") {
-            let color: CIColor
-            switch selectedFilter {
-            case .green:
-                color = CIColor(red: 0.15, green: 1.0, blue: 0.25)
-            case .whitePhosphor:
-                color = CIColor(red: 0.72, green: 0.90, blue: 1.0)
-            case .red:
-                color = CIColor(red: 1.0, green: 0.08, blue: 0.08)
-            case .normal:
-                color = CIColor.white
-            }
-            monoFilter.setValue(image, forKey: kCIInputImageKey)
-            monoFilter.setValue(color, forKey: kCIInputColorKey)
-            monoFilter.setValue(1.0, forKey: kCIInputIntensityKey)
-            if let out = monoFilter.outputImage { image = out }
-        }
-
-        // 6. Zamansal Denoise (Bellek havuzunu kilitlemeden kare harmanlama)
-        if denoiseStrength > 0.05, let prevCG = lastRenderedCGImage,
-           let dissolve = CIFilter(name: "CIDissolveTransition") {
-            let prevCI = CIImage(cgImage: prevCG)
-            dissolve.setValue(image, forKey: kCIInputImageKey)
-            dissolve.setValue(prevCI, forKey: kCIInputTargetImageKey)
-            dissolve.setValue(denoiseStrength, forKey: kCIInputTimeKey)
-            if let blended = dissolve.outputImage {
-                image = blended
-            }
-        }
-
-        if let cgImage = ciContext.createCGImage(image, from: extent) {
-            lastRenderedCGImage = cgImage
-            DispatchQueue.main.async {
-                self.currentFrame = cgImage
-            }
-        }
-    }
-}
+        let extentVector = CIVector(
+            x: rawImage.extent.origin.x,
+            y: rawImage.extent.origin.y,
+            z: rawImage.extent.size.width,
+            w: rawImage.extent.size.height
+        )
+        guard let avgFilter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: rawImage,
