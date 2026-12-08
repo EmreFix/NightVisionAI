@@ -37,15 +37,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var minISO: Float = 50
     @Published var maxISO: Float = 2000
 
-    @Published var iso: Float = 1200 {
+    @Published var iso: Float = 800 {
         didSet { updateExposure() }
     }
-    @Published var shutterSpeed: Double = 1.0 / 24.0 {
+    @Published var shutterSpeed: Double = 1.0 / 30.0 {
         didSet { updateExposure() }
     }
-    @Published var shadowLift: Double = 0.65
-    @Published var digitalBoost: Float = 0.4
-    @Published var denoiseStrength: Double = 0.35
+    @Published var shadowLift: Double = 0.20
+    @Published var digitalBoost: Float = 0.0
+    @Published var denoiseStrength: Double = 0.25
     @Published var selectedFilter: NVGFilter = .green
     @Published var selectedLens: CameraLens = .wide
     @Published var performanceMode: PerformanceMode = .night
@@ -57,7 +57,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         didSet { applyFocusMode() }
     }
 
-    // Kademeli Gizli Fener: Kapalı -> %1 -> %5 -> %20
+    // Yapay Zeka Destekli Otomatik Fener
+    @Published var autoTorchEnabled: Bool = false {
+        didSet {
+            if !autoTorchEnabled {
+                torchEnabled = false
+            }
+        }
+    }
     @Published var torchEnabled: Bool = false {
         didSet { updateTorch() }
     }
@@ -133,22 +140,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.performanceMode = nextMode
         }
         applyFrameRate(for: nextMode)
-    }
-
-    // Tek dokunuşla kademeli fener: Kapalı -> %1 -> %5 -> %20 -> Kapalı
-    func cycleTorch() {
-        DispatchQueue.main.async {
-            if !self.torchEnabled {
-                self.torchLevel = 0.01
-                self.torchEnabled = true
-            } else if self.torchLevel < 0.03 {
-                self.torchLevel = 0.05
-            } else if self.torchLevel < 0.12 {
-                self.torchLevel = 0.20
-            } else {
-                self.torchEnabled = false
-            }
-        }
     }
 
     private func updateTorch() {
@@ -321,23 +312,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         guard let avgFilter = areaAvgFilter else { return }
 
-        // Fener açıkken tüm ekranı ölç (merkez parlamasından dolayı etraf kararmasın), kapalıyken merkezi ölç
-        let measureRect: CGRect
-        if torchEnabled {
-            measureRect = rawImage.extent
-        } else {
-            let w = rawImage.extent.width
-            let h = rawImage.extent.height
-            measureRect = CGRect(
-                x: rawImage.extent.origin.x + w * 0.35,
-                y: rawImage.extent.origin.y + h * 0.35,
-                width: w * 0.30,
-                height: h * 0.30
-            )
-        }
-
+        // Tüm ekran ortalamasını ölç (orta aydınlıkta ve fenerde patlamayı önler)
         avgFilter.setValue(rawImage, forKey: kCIInputImageKey)
-        avgFilter.setValue(CIVector(cgRect: measureRect), forKey: kCIInputExtentKey)
+        avgFilter.setValue(CIVector(cgRect: rawImage.extent), forKey: kCIInputExtentKey)
         guard let outputImage = avgFilter.outputImage else { return }
 
         var bitmap = [UInt8](repeating: 0, count: 4)
@@ -352,13 +329,41 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
 
-        if luma >= 0.22 && luma <= 0.36 {
+        // Otomatik Gizli Fener Kontrolü (Sadece zifiri karanlıkta açılır)
+        if autoTorchEnabled {
+            let isMaxedOut = iso >= maxISO * 0.92
+            if !torchEnabled {
+                if isMaxedOut && luma < 0.09 {
+                    DispatchQueue.main.async {
+                        self.torchLevel = 0.01
+                        self.torchEnabled = true
+                    }
+                }
+            } else {
+                // Fener açıkken ortam aydınlandıysa veya çok yakına bakılıyorsa kıs / kapat
+                if luma > 0.32 || iso < maxISO * 0.65 {
+                    if torchLevel > 0.015 {
+                        let nextLevel = max(0.01, torchLevel - 0.02)
+                        DispatchQueue.main.async { self.torchLevel = nextLevel }
+                    } else {
+                        DispatchQueue.main.async { self.torchEnabled = false }
+                    }
+                } else if isMaxedOut && luma < 0.08 && torchLevel < 0.12 {
+                    // Hâlâ çok karanlıksa gizliliği bozmadan (max %12) kademeli artır
+                    let nextLevel = min(0.12, torchLevel + 0.02)
+                    DispatchQueue.main.async { self.torchLevel = nextLevel }
+                }
+            }
+        }
+
+        // Orta aydınlıkta patlamayı önleyen dengeli hedef aralığı (0.16 - 0.28)
+        if luma >= 0.16 && luma <= 0.28 {
             return
         }
 
-        let targetLuma = 0.29
+        let targetLuma = 0.21
         let safeLuma = max(luma, 0.015)
-        let factor = min(3.5, max(0.25, targetLuma / safeLuma))
+        let factor = min(3.0, max(0.25, targetLuma / safeLuma))
 
         let minSh = 1.0 / 4000.0
         let maxSh: Double
@@ -392,22 +397,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             nextShutter = min(maxSh, newExposure / Double(maxISO))
         }
 
+        // Orta aydınlıkta patlamayı engellemek için yapay destekler sadece gerçek karanlıkta açılır
         let isoRatio = Double((nextISO - minISO) / max(1.0, maxISO - minISO))
         let nextShadow: Double
         let nextBoost: Float
         let nextDenoise: Double
 
-        if isoRatio < 0.30 {
-            nextShadow = torchEnabled ? 0.35 : 0.0
+        if isoRatio < 0.50 {
+            // Aydınlık ve orta aydınlık ortam: yapay destekler tamamen kapalı
+            nextShadow = 0.0
             nextBoost = 0.0
             nextDenoise = 0.0
-        } else if isoRatio < 0.88 {
-            nextShadow = max(torchEnabled ? 0.55 : 0.0, (isoRatio - 0.30) * 0.85)
-            nextBoost = Float((isoRatio - 0.30) * 0.35)
-            nextDenoise = isoRatio * 0.40
+        } else if isoRatio < 0.90 {
+            // Loş ortam: sadece hafif gölge açma ve denoise, boost kapalı
+            nextShadow = (isoRatio - 0.50) * 0.70
+            nextBoost = 0.0
+            nextDenoise = (isoRatio - 0.40) * 0.55
         } else {
-            nextShadow = 0.90
-            nextBoost = luma < 0.12 ? 1.1 : 0.55
+            // Zifiri / Çok karanlık ortam: tam gece görüş desteği
+            nextShadow = 0.85
+            nextBoost = luma < 0.10 ? 0.90 : 0.35
             nextDenoise = 0.55
         }
 
@@ -420,7 +429,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    // Artık ham karanlık kareye değil, aydınlatılmış ve keskinleştirilmiş görüntüye bakar
     private func runHumanDetection(on enhancedImage: CIImage) {
         guard enableVisionAI else {
             if !detectedHumans.isEmpty {
@@ -472,20 +480,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 2. Gerçek Gece Görüş Gama Eğrisi
-        if shadowLift > 0.15, let filter = gammaFilter {
-            let gammaPower = max(0.55, 1.0 - (shadowLift * 0.42))
+        // 2. Gece Görüş Gama Eğrisi (Sadece gerçek karanlıkta devreye girer)
+        if shadowLift > 0.35, let filter = gammaFilter {
+            let gammaPower = max(0.60, 1.0 - ((shadowLift - 0.35) * 0.55))
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(gammaPower, forKey: "inputPower")
             if let out = filter.outputImage { image = out }
         }
 
-        // 3. Gölge Açma + Fener Parlaması Bastırma
+        // 3. Gölge Açma + Parlama Bastırma
         if shadowLift > 0.05 || torchEnabled, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
-            // Fener açıkken parlak noktaları agresif bastır (0.35), kapalıyken dengeli (0.65)
-            filter.setValue(torchEnabled ? 0.35 : 0.65, forKey: "inputHighlightAmount")
+            filter.setValue(torchEnabled ? 0.35 : 0.60, forKey: "inputHighlightAmount")
             if let out = filter.outputImage { image = out }
         }
 
@@ -496,7 +503,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 5. Kenar Keskinleştirme (Karanlıkta siluetleri belirginleştirir)
+        // 5. Kenar Keskinleştirme
         if let filter = sharpenFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(1.5, forKey: kCIInputRadiusKey)
@@ -504,18 +511,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        // 6. Aydınlatılmış ve keskinleştirilmiş görüntü üzerinde İnsan Algılama (Fosfor boyamadan önce)
+        // 6. Aydınlatılmış görüntü üzerinde İnsan Algılama
         runHumanDetection(on: image)
 
         // 7. NVG Kontrast & Siyah Dengesi
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.08 : 1.22, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : -0.03, forKey: kCIInputBrightnessKey)
+            filter.setValue(selectedFilter == .normal ? 1.05 : 1.18, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 0.0 : -0.02, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
-        // 8. P43 Yeşil / P45 Beyaz Fosfor Renk Matrisi
+        // 8. Fosfor Renk Matrisi
         if selectedFilter != .normal, let filter = monoFilter {
             let color: CIColor
             switch selectedFilter {
