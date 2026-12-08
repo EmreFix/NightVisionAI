@@ -145,7 +145,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }()
 
     private let noiseFilter = CIFilter(name: "CINoiseReduction")
-    private let gammaFilter = CIFilter(name: "CIGammaAdjust")
     private let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust")
     private let exposureFilter = CIFilter(name: "CIExposureAdjust")
     private let sharpenFilter = CIFilter(name: "CIUnsharpMask")
@@ -531,7 +530,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 self.applyExposureToDevice(device, iso: self.iso, shutter: self.shutterSpeed)
             }
             if let uwDevice = self.ultraWideDevice {
-                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.4)
+                let uwISO = min(uwDevice.activeFormat.maxISO, self.iso * 1.15)
                 self.applyExposureToDevice(uwDevice, iso: uwISO, shutter: self.shutterSpeed)
             }
         }
@@ -566,13 +565,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         smoothedLuma = smoothedLuma * 0.80 + avgLuma * 0.20
 
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
-        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.72) / 0.28))
+        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.65) / 0.35))
 
-        currentHighlightCompression = torchEnabled ? 0.35 : (0.72 - highlightRisk * 0.32)
+        currentHighlightCompression = torchEnabled ? 0.25 : (0.60 - highlightRisk * 0.30)
 
-        let targetLuma = 0.24
-        let safeLuma = max(avgLuma, 0.012)
-        let factor = min(2.2, max(0.50, targetLuma / safeLuma))
+        let targetLuma = 0.21
+        let safeLuma = max(avgLuma, 0.015)
+        let factor = min(1.75, max(0.45, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
@@ -633,7 +632,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.20 && avgLuma <= 0.28 {
+        if avgLuma >= 0.19 && avgLuma <= 0.25 {
             return
         }
 
@@ -660,17 +659,17 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetBoost: Float
 
         if resolvedMode == .turbo60 && darknessScore < 0.25 {
-            targetShadow = 0.12
+            targetShadow = 0.04
             targetDenoise = 0.0
-            targetBoost = 0.15
+            targetBoost = 0.0
         } else {
-            let activeDark = max(0.0, min(1.0, (darknessScore - 0.10) / 0.90))
-            targetShadow = min(1.0, 0.15 + activeDark * 0.95)
-            targetDenoise = min(0.35, activeDark * 0.35)
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.15) / 0.85))
+            targetShadow = min(0.65, activeDark * 0.65 * (1.0 - highlightRisk * 0.5))
+            targetDenoise = min(0.45, activeDark * 0.45)
 
-            let boostBase = max(0.0, min(1.0, (activeDark - 0.20) / 0.80))
-            let safeBoost = boostBase * (1.0 - highlightRisk * 0.35)
-            targetBoost = Float(min(2.10, 0.10 + safeBoost * 2.00))
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.25) / 0.75))
+            let safeBoost = boostBase * (1.0 - highlightRisk * 0.65)
+            targetBoost = Float(min(1.10, safeBoost * 1.10))
         }
 
         let targetStealth: Double
@@ -822,21 +821,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if denoiseStrength > 0.18, let filter = noiseFilter {
+        if denoiseStrength > 0.12, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.035, forKey: "inputNoiseLevel")
+            filter.setValue(denoiseStrength * 0.04, forKey: "inputNoiseLevel")
             filter.setValue(0.75, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
-        if shadowLift > 0.20, let filter = gammaFilter {
-            let gammaPower = max(0.62, 1.0 - ((shadowLift - 0.20) * 0.45))
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(gammaPower, forKey: "inputPower")
-            if let out = filter.outputImage { image = out }
-        }
-
-        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.70, let filter = shadowFilter {
+        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.60, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
             filter.setValue(currentHighlightCompression, forKey: "inputHighlightAmount")
@@ -845,14 +837,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if digitalBoost > 0.02, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 0.85, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * 0.55, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
         if let filter = sharpenFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(1.0, forKey: kCIInputRadiusKey)
-            filter.setValue(0.55, forKey: kCIInputIntensityKey)
+            filter.setValue(0.50, forKey: kCIInputIntensityKey)
             if let out = filter.outputImage { image = out }
         }
 
@@ -860,8 +852,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.05 : 1.18, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : 0.02, forKey: kCIInputBrightnessKey)
+            filter.setValue(selectedFilter == .normal ? 1.02 : 1.12, forKey: kCIInputContrastKey)
+            filter.setValue(0.0, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
