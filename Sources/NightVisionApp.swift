@@ -51,7 +51,6 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Canlı Kamera Görüntüsü + Tam Ölçekli Hedef Kutuları
             GeometryReader { geo in
                 ZStack {
                     if let frame = camera.currentFrame {
@@ -101,7 +100,6 @@ struct ContentView: View {
             }
             .ignoresSafeArea()
 
-            // Taktik Nişangah
             if showReticle {
                 ZStack {
                     Circle()
@@ -117,16 +115,13 @@ struct ContentView: View {
                 .allowsHitTesting(false)
             }
 
-            // Otomatik Gizlilik Karartma Katmanı
             Color.black
                 .opacity(camera.stealthDim)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
-            // Modern Taktik HUD
             if showHUD {
                 VStack(spacing: 0) {
-                    // Üst Telemetri & Hızlı Mod Barı
                     HStack(spacing: 4) {
                         HStack(spacing: 5) {
                             Text("ISO \(Int(camera.iso))")
@@ -142,7 +137,6 @@ struct ContentView: View {
                         Spacer()
 
                         HStack(spacing: 4) {
-                            // Otomatik Fener Anahtarı
                             Button(action: { camera.autoTorchEnabled.toggle() }) {
                                 HStack(spacing: 2) {
                                     Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
@@ -158,7 +152,6 @@ struct ContentView: View {
                                 .cornerRadius(6)
                             }
 
-                            // Odak Kilidi (∞ = Sonsuz Kilitli, AF = Otomatik)
                             HudToggleButton(
                                 label: camera.infinityFocusLocked ? "∞" : "AF",
                                 isActive: camera.infinityFocusLocked,
@@ -167,7 +160,6 @@ struct ContentView: View {
                                 camera.infinityFocusLocked.toggle()
                             }
 
-                            // 4'lü Mod Seçici: OTO -> GECE -> 60FPS -> EKO
                             HudToggleButton(
                                 label: camera.performanceMode.rawValue,
                                 isActive: camera.performanceMode != .eco,
@@ -176,7 +168,6 @@ struct ContentView: View {
                                 camera.cyclePerformanceMode()
                             }
 
-                            // Otomatik Pozlama (AE)
                             HudToggleButton(label: "AE", isActive: camera.autoExposure, accent: hudAccent) {
                                 camera.autoExposure.toggle()
                             }
@@ -196,7 +187,6 @@ struct ContentView: View {
 
                     Spacer()
 
-                    // Açılır/Kapanır Manuel Ayar Paneli
                     if showSettings {
                         VStack(spacing: 7) {
                             SliderRow(
@@ -247,7 +237,6 @@ struct ContentView: View {
                                 accent: hudAccent
                             )
 
-                            // Otomatik / Manuel Gizlilik Satırı
                             HStack(spacing: 6) {
                                 Text("GİZLİLİK")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -283,7 +272,6 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Lens Seçici (0.5+1x / 0.5x / 1x / 2x) + Nişangah
                     HStack(spacing: 6) {
                         ForEach(CameraLens.allCases, id: \.self) { lens in
                             Button(action: { camera.switchLens(to: lens) }) {
@@ -313,7 +301,6 @@ struct ContentView: View {
                     }
                     .padding(.bottom, 10)
 
-                    // Alt Filtre & Ayarlar Barı
                     HStack(spacing: 6) {
                         ForEach(NVGFilter.allCases, id: \.self) { filter in
                             Button(action: { camera.selectFilter(filter) }) {
