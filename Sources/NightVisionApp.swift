@@ -169,7 +169,7 @@ struct ContentView: View {
                             title: "ENSTANTANE",
                             valueText: "1/\(Int(round(1.0 / camera.shutterSpeed)))s",
                             value: $camera.shutterSpeed,
-                            range: (1.0 / 60.0)...(1.0 / 8.0)
+                            range: (1.0 / 4000.0)...(1.0 / 8.0)
                         )
 
                         SliderRowDouble(
