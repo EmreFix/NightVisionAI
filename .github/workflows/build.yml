@@ -8,6 +8,7 @@ on:
 jobs:
   build:
     runs-on: macos-15
+
     steps:
       - name: Kodu İndir
         uses: actions/checkout@v4
@@ -26,7 +27,7 @@ jobs:
             -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_IDENTITY="" \
             CONFIGURATION_BUILD_DIR=$PWD/build \
             build
 
