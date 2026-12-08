@@ -163,9 +163,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var ultraWideDevice: AVCaptureDevice?
     private var latestUltraWideImage: CIImage?
 
+    private let maskLock = NSLock()
+    private var latestPersonMask: CIImage?
+
     private var isProcessingVision = false
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
+    private var smoothedLuma: Double = 0.20
+    private var lastTorchToggleTime: TimeInterval = 0
+    private var lastTorchAdjustTime: TimeInterval = 0
     private var smoothedNormalizedExposure: Double = 0.006
     private var currentHighlightCompression: Double = 0.65
 
@@ -579,6 +585,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         lastAutoSyncTime = now
 
         let avgLuma = measureLuma(filter: areaAvgFilter, image: rawImage)
+        smoothedLuma = smoothedLuma * 0.80 + avgLuma * 0.20
+
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
         let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.72) / 0.28))
 
@@ -615,27 +623,36 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             maxSh = 1.0 / 15.0
         }
 
+        // Kararlı Dinamik Fener Kontrolü (%1 - %30, aç-kapa döngüsünü engeller)
         if autoTorchEnabled && resolvedMode != .turbo60 {
-            let isSensorMaxed = (iso >= maxISO * 0.96) && (shutterSpeed >= maxSh * 0.90)
+            let isSensorMaxed = (iso >= maxISO * 0.94) && (shutterSpeed >= maxSh * 0.88)
+            let canToggle = (now - lastTorchToggleTime) >= 2.0
+
             if !torchEnabled {
-                if isSensorMaxed && avgLuma < 0.05 {
+                if canToggle && isSensorMaxed && smoothedLuma < 0.05 {
+                    lastTorchToggleTime = now
+                    lastTorchAdjustTime = now
                     DispatchQueue.main.async {
-                        self.torchLevel = 0.01
+                        self.torchLevel = 0.02
                         self.torchEnabled = true
                     }
                 }
             } else {
-                if avgLuma > 0.14 || iso < maxISO * 0.88 {
+                let shouldTurnOff = canToggle && (
+                    (torchLevel <= 0.015 && smoothedLuma > 0.18) ||
+                    (smoothedLuma > 0.30) ||
+                    (iso < maxISO * 0.65 && torchLevel <= 0.02)
+                )
+                if shouldTurnOff {
+                    lastTorchToggleTime = now
                     DispatchQueue.main.async { self.torchEnabled = false }
-                } else {
-                    let lumaError = 0.08 - avgLuma
-                    if abs(lumaError) > 0.012 {
-                        let step = Float(lumaError * 0.08)
-                        let nextLevel = max(0.01, min(0.05, torchLevel + step))
-
-                        if nextLevel <= 0.011 && avgLuma > 0.095 {
-                            DispatchQueue.main.async { self.torchEnabled = false }
-                        } else {
+                } else if (now - lastTorchAdjustTime) >= 0.25 {
+                    let lumaError = 0.12 - smoothedLuma
+                    if abs(lumaError) > 0.035 {
+                        lastTorchAdjustTime = now
+                        let step = Float(lumaError * 0.10)
+                        let nextLevel = max(0.01, min(0.30, torchLevel + step))
+                        if abs(nextLevel - torchLevel) >= 0.005 {
                             DispatchQueue.main.async { self.torchLevel = nextLevel }
                         }
                     }
@@ -676,17 +693,30 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         } else {
             let activeDark = max(0.0, min(1.0, (darknessScore - 0.15) / 0.85))
             targetShadow = min(1.0, activeDark * 1.05)
-            // Temiz, parazitsiz görüntü için güçlü GPU denoise
             targetDenoise = min(0.75, activeDark * 0.75)
 
-            // Dengeli, patlamayan boost
             let boostBase = max(0.0, min(1.0, (activeDark - 0.30) / 0.70))
             let safeBoost = boostBase * (1.0 - highlightRisk * 0.40)
             targetBoost = Float(min(1.85, safeBoost * 1.85))
         }
 
-        // Otomatik Gizlilik: Maksimum %88
-        let targetStealth = max(0.0, min(0.88, max(0.0, (darknessScore - 0.15) / 0.85) * 0.88))
+        // Otomatik Gizlilik: Fener açıksa fener şiddetine göre (%5 -> %85, %10 -> %75, %30 -> %60)
+        let targetStealth: Double
+        if torchEnabled {
+            let t = Double(torchLevel)
+            if t <= 0.05 {
+                let ratio = max(0.0, (t - 0.01) / 0.04)
+                targetStealth = 0.88 - ratio * 0.03
+            } else if t <= 0.10 {
+                let ratio = (t - 0.05) / 0.05
+                targetStealth = 0.85 - ratio * 0.10
+            } else {
+                let ratio = min(1.0, (t - 0.10) / 0.20)
+                targetStealth = 0.75 - ratio * 0.15
+            }
+        } else {
+            targetStealth = max(0.0, min(0.88, max(0.0, (darknessScore - 0.15) / 0.85) * 0.88))
+        }
 
         let alphaISO: Float = 0.50
         let alphaShutter: Double = 0.40
@@ -762,6 +792,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func runHumanDetection(on enhancedImage: CIImage) {
         guard enableVisionAI else {
+            maskLock.lock()
+            latestPersonMask = nil
+            maskLock.unlock()
             if !detectedHumans.isEmpty {
                 DispatchQueue.main.async { self.detectedHumans = [] }
             }
@@ -769,7 +802,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
 
         let now = CACurrentMediaTime()
-        let visionInterval = (effectiveMode() == .eco) ? 0.45 : 0.22
+        let visionInterval = (effectiveMode() == .eco) ? 0.35 : 0.12
         guard !isProcessingVision, now - lastVisionTime >= visionInterval else { return }
 
         isProcessingVision = true
@@ -777,17 +810,44 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         visionQueue.async {
             defer { self.isProcessingVision = false }
-            let request = VNDetectHumanRectanglesRequest()
-            request.upperBodyOnly = false
+
+            let rectRequest = VNDetectHumanRectanglesRequest()
+            rectRequest.upperBodyOnly = false
+
+            var requests: [VNRequest] = [rectRequest]
+            var segRequest: VNGeneratePersonSegmentationRequest?
+
+            if #available(iOS 15.0, *) {
+                let req = VNGeneratePersonSegmentationRequest()
+                req.qualityLevel = .fast
+                req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+                segRequest = req
+                requests.append(req)
+            }
 
             let handler = VNImageRequestHandler(ciImage: enhancedImage, orientation: .up, options: [:])
             do {
-                try handler.perform([request])
-                let boxes = (request.results ?? []).map { $0.boundingBox }
+                try handler.perform(requests)
+                let boxes = (rectRequest.results ?? []).map { $0.boundingBox }
+
+                var newMask: CIImage? = nil
+                if #available(iOS 15.0, *),
+                   let pixelBuffer = segRequest?.results?.first?.pixelBuffer,
+                   !boxes.isEmpty {
+                    newMask = CIImage(cvPixelBuffer: pixelBuffer)
+                }
+
+                self.maskLock.lock()
+                self.latestPersonMask = newMask
+                self.maskLock.unlock()
+
                 DispatchQueue.main.async {
                     self.detectedHumans = boxes
                 }
             } catch {
+                self.maskLock.lock()
+                self.latestPersonMask = nil
+                self.maskLock.unlock()
                 DispatchQueue.main.async {
                     self.detectedHumans = []
                 }
@@ -795,95 +855,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    // Algılanan insan silüetine parlak dış şerit (kontur) + hafif termal vurgu uygular
+    private func applyPersonOutlineOverlay(to baseImage: CIImage, extent: CGRect) -> CIImage {
+        guard enableVisionAI else { return baseImage }
 
-        if output == ultraWideOutput {
-            latestUltraWideImage = CIImage(cvPixelBuffer: pixelBuffer)
-            return
+        maskLock.lock()
+        let rawMask = latestPersonMask
+        maskLock.unlock()
+
+        guard let mask = rawMask, mask.extent.width > 0, mask.extent.height > 0 else {
+            return baseImage
         }
 
-        var image = CIImage(cvPixelBuffer: pixelBuffer)
-        let extent = image.extent
+        let scaleX = extent.width / mask.extent.width
+        let scaleY = extent.height / mask.extent.height
+        let scaledMask = mask.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY)).cropped(to: extent)
 
-        runSmartSceneAnalysis(on: image)
+        let dilated = scaledMask
+            .clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 3.5])
+            .cropped(to: extent)
 
-        if selectedLens == .fusion, let uwImage = latestUltraWideImage {
-            image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
-        }
-
-        // 1. Güçlü GPU Gürültü Azaltma (Karıncalanmayı keser)
-        if denoiseStrength > 0.05, let filter = noiseFilter {
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.10, forKey: "inputNoiseLevel")
-            filter.setValue(0.45, forKey: "inputSharpness")
-            if let out = filter.outputImage { image = out }
-        }
-
-        // 2. Gama Eğrisi
-        if shadowLift > 0.25, let filter = gammaFilter {
-            let gammaPower = max(0.58, 1.0 - ((shadowLift - 0.25) * 0.50))
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(gammaPower, forKey: "inputPower")
-            if let out = filter.outputImage { image = out }
-        }
-
-        // 3. Gölge Açma & Parlama Bastırma
-        if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.70, let filter = shadowFilter {
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(shadowLift, forKey: "inputShadowAmount")
-            filter.setValue(currentHighlightCompression, forKey: "inputHighlightAmount")
-            if let out = filter.outputImage { image = out }
-        }
-
-        // 4. Dengeli Dijital Boost
-        if digitalBoost > 0.02, let filter = exposureFilter {
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 0.75, forKey: kCIInputEVKey)
-            if let out = filter.outputImage { image = out }
-        }
-
-        // 5. Karanlıkta Kısılan Akıllı Keskinleştirme (Paraziti büyütmez)
-        if let filter = sharpenFilter {
-            let adaptiveSharpness = max(0.18, 0.55 - (denoiseStrength * 0.50))
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.2, forKey: kCIInputRadiusKey)
-            filter.setValue(adaptiveSharpness, forKey: kCIInputIntensityKey)
-            if let out = filter.outputImage { image = out }
-        }
-
-        runHumanDetection(on: image)
-
-        // 6. Temiz Siyah Tabanlı NVG Kontrast
-        if let filter = contrastFilter {
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.05 : 1.22, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : -0.04, forKey: kCIInputBrightnessKey)
-            if let out = filter.outputImage { image = out }
-        }
-
-        if selectedFilter != .normal, let filter = monoFilter {
-            let color: CIColor
-            switch selectedFilter {
-            case .green:
-                color = CIColor(red: 0.10, green: 1.0, blue: 0.22)
-            case .whitePhosphor:
-                color = CIColor(red: 0.65, green: 0.92, blue: 1.0)
-            case .red:
-                color = CIColor(red: 1.0, green: 0.06, blue: 0.06)
-            case .normal:
-                color = CIColor.white
-            }
-            filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(color, forKey: kCIInputColorKey)
-            filter.setValue(1.0, forKey: kCIInputIntensityKey)
-            if let out = filter.outputImage { image = out }
-        }
-
-        if let cgImage = ciContext.createCGImage(image, from: extent) {
-            DispatchQueue.main.async {
-                self.currentFrame = cgImage
-            }
-        }
-    }
-}
+        let outlineMask = dilated
+            .applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackground
