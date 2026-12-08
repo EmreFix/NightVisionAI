@@ -17,7 +17,6 @@ struct ContentView: View {
     @State private var showHUD = true
     @State private var showSettings = false
     @State private var showReticle = true
-    @State private var stealthDim: Double = 0.0
 
     private var targetColor: Color {
         switch camera.selectedFilter {
@@ -107,9 +106,9 @@ struct ContentView: View {
                 .allowsHitTesting(false)
             }
 
-            // Gizlilik Karartma Katmanı
+            // Otomatik Gizlilik Karartma Katmanı
             Color.black
-                .opacity(stealthDim)
+                .opacity(camera.stealthDim)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
@@ -157,7 +156,7 @@ struct ContentView: View {
                                 camera.infinityFocusLocked.toggle()
                             }
 
-                            // 4'lü Mod Seçici: GECE -> OTO -> 60FPS -> EKO
+                            // 4'lü Mod Seçici: OTO -> GECE -> 60FPS -> EKO
                             HudToggleButton(
                                 label: camera.performanceMode.rawValue,
                                 isActive: camera.performanceMode != .eco,
@@ -166,7 +165,7 @@ struct ContentView: View {
                                 camera.cyclePerformanceMode()
                             }
 
-                            // Otomatik Pozlama / Akıllı Ayar (AE)
+                            // Otomatik Pozlama (AE)
                             HudToggleButton(label: "AE", isActive: camera.autoExposure, accent: hudAccent) {
                                 camera.autoExposure.toggle()
                             }
@@ -237,13 +236,32 @@ struct ContentView: View {
                                 accent: hudAccent
                             )
 
-                            SliderRowDouble(
-                                title: "GİZLİLİK",
-                                valueText: "%\(Int(stealthDim * 100))",
-                                value: $stealthDim,
-                                range: 0.0...0.85,
-                                accent: hudAccent
-                            )
+                            // Otomatik / Manuel Gizlilik Satırı
+                            HStack(spacing: 6) {
+                                Text("GİZLİLİK")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(hudAccent)
+                                    .frame(width: 54, alignment: .leading)
+
+                                Button(action: { camera.autoStealthDim.toggle() }) {
+                                    Text("OTO")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .padding(.horizontal, 5)
+                                        .frame(height: 20)
+                                        .background(camera.autoStealthDim ? hudAccent : Color.black.opacity(0.55))
+                                        .foregroundColor(camera.autoStealthDim ? .black : hudAccent)
+                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(hudAccent.opacity(0.5), lineWidth: 1))
+                                        .cornerRadius(4)
+                                }
+
+                                Slider(value: $camera.stealthDim, in: 0.0...0.85)
+                                    .accentColor(hudAccent)
+
+                                Text("%\(Int(camera.stealthDim * 100))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(hudAccent)
+                                    .frame(width: 38, alignment: .trailing)
+                            }
                         }
                         .padding(12)
                         .background(Color.black.opacity(0.78))
