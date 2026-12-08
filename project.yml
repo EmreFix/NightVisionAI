@@ -1,1 +1,24 @@
-
+name: NightVisionAI
+options:
+  bundleIdPrefix: com.nvg
+targets:
+  NightVisionAI:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nvg.nightvisionai
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: NightVision AI
+        NSCameraUsageDescription: "Gece görüşü ve yapay zeka hedef tespiti için kamera erişimi gereklidir."
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
