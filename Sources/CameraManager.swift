@@ -166,7 +166,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var isProcessingVision = false
     private var lastVisionTime: TimeInterval = 0
     private var lastAutoSyncTime: TimeInterval = 0
-    private var lastModeSwitchTime: TimeInterval = 0
     private var smoothedNormalizedExposure: Double = 0.006
     private var currentHighlightCompression: Double = 0.65
 
@@ -231,7 +230,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             autoTorchEnabled = defaults.bool(forKey: PrefKeys.autoTorch)
         }
         if defaults.object(forKey: PrefKeys.stealthDim) != nil {
-            stealthDim = defaults.double(forKey: PrefKeys.stealthDim)
+            stealthDim = min(1.0, max(0.0, defaults.double(forKey: PrefKeys.stealthDim)))
         }
         if defaults.object(forKey: PrefKeys.autoStealth) != nil {
             autoStealthDim = defaults.bool(forKey: PrefKeys.autoStealth)
@@ -311,10 +310,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         DispatchQueue.main.async {
             self.performanceMode = nextMode
             if nextMode == .night {
-                self.selectedFilter = self.preferredNightFilter
                 self.infinityFocusLocked = true
             } else if nextMode == .turbo60 {
-                self.selectedFilter = .normal
                 self.infinityFocusLocked = false
             }
         }
@@ -577,67 +574,28 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func runSmartSceneAnalysis(on rawImage: CIImage) {
         let now = CACurrentMediaTime()
         let activeMode = effectiveMode()
-        let interval = (activeMode == .eco) ? 0.16 : 0.07
+        let interval = (activeMode == .eco) ? 0.14 : 0.06
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
 
         let avgLuma = measureLuma(filter: areaAvgFilter, image: rawImage)
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
-        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.72) / 0.28))
+        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.82) / 0.18))
 
-        currentHighlightCompression = torchEnabled ? 0.35 : (0.72 - highlightRisk * 0.32)
+        currentHighlightCompression = torchEnabled ? 0.42 : (0.78 - highlightRisk * 0.25)
 
-        let targetLuma = 0.22
-        let safeLuma = max(avgLuma, 0.012)
-        let factor = min(2.4, max(0.40, targetLuma / safeLuma))
+        let targetLuma = 0.25
+        let safeLuma = max(avgLuma, 0.008)
+        let factor = min(2.8, max(0.38, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.8 : 1.0
+        let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.6 : 1.0
         let normalizedExposure = desiredExposure / lensApertureFactor
-        smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
+        smoothedNormalizedExposure = smoothedNormalizedExposure * 0.60 + normalizedExposure * 0.40
 
-        // OTO modunda Aydınlık (NORMAL + 0.5x + AF + 60FPS) <-> Karanlık (Fosfor + Gece Lensi + ∞ + GECE)
-        if performanceMode == .auto && now - lastModeSwitchTime >= 1.2 {
-            let isBrightScene = (avgLuma > 0.34) || (smoothedNormalizedExposure < 0.012 && avgLuma > 0.22)
-            let isDarkScene = (avgLuma < 0.11 && smoothedNormalizedExposure > 0.020)
-
-            if isBrightScene && autoIsNightActive {
-                autoIsNightActive = false
-                lastModeSwitchTime = now
-                DispatchQueue.main.async {
-                    self.isSystemTransitioning = true
-                    self.selectedFilter = .normal
-                    self.infinityFocusLocked = false
-                    if self.autoTorchEnabled && self.torchEnabled {
-                        self.torchEnabled = false
-                    }
-                    self.isSystemTransitioning = false
-                }
-                if selectedLens != .ultraWide {
-                    switchLens(to: .ultraWide, userInitiated: false)
-                } else {
-                    applyFrameRate(for: .auto)
-                }
-            } else if isDarkScene && !autoIsNightActive {
-                autoIsNightActive = true
-                lastModeSwitchTime = now
-                let nightFilter = preferredNightFilter
-                let targetNightLens = preferredNightLens
-                DispatchQueue.main.async {
-                    self.isSystemTransitioning = true
-                    self.selectedFilter = nightFilter
-                    self.infinityFocusLocked = true
-                    self.isSystemTransitioning = false
-                }
-                if selectedLens != targetNightLens {
-                    switchLens(to: targetNightLens, userInitiated: false)
-                } else {
-                    applyFrameRate(for: .auto)
-                }
-            }
-        }
+        // Otomatik filtre/lens geçişi kaldırıldı; seçili filtre ve lens sabit kalır.
 
         let resolvedMode = effectiveMode()
 
@@ -687,7 +645,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.19 && avgLuma <= 0.26 {
+        if avgLuma >= 0.21 && avgLuma <= 0.26 {
             return
         }
 
@@ -713,26 +671,28 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetDenoise: Double
         let targetBoost: Float
 
-        if resolvedMode == .turbo60 && darknessScore < 0.35 {
+        if resolvedMode == .turbo60 && darknessScore < 0.20 {
             targetShadow = 0.0
             targetDenoise = 0.0
             targetBoost = 0.0
         } else {
-            let activeDark = max(0.0, min(1.0, (darknessScore - 0.20) / 0.80))
-            targetShadow = min(1.0, activeDark * 1.05)
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.05) / 0.95))
+            targetShadow = min(1.0, activeDark * 1.35)
             targetDenoise = min(0.45, activeDark * 0.45)
 
-            let boostBase = max(0.0, (activeDark - 0.45) / 0.55)
-            let safeBoost = boostBase * (1.0 - highlightRisk * 0.45)
-            targetBoost = Float(min(1.6, safeBoost * 1.6))
+            // Karanlıkta daha güçlü ve erken devreye giren boost kazancı
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.05) / 0.95))
+            let safeBoost = boostBase * (1.0 - highlightRisk * 0.15)
+            targetBoost = Float(min(3.2, safeBoost * 3.2))
         }
 
-        let targetStealth = max(0.0, min(0.60, (darknessScore - 0.15) * 0.72))
+        // Otomatik Gizlilik: Karanlıkta %95 - %100 karartma seviyesine kadar çıkar
+        let targetStealth = max(0.0, min(1.0, max(0.0, (darknessScore - 0.10) / 0.90)))
 
-        let alphaISO: Float = 0.55
-        let alphaShutter: Double = 0.45
-        let alphaFilter: Double = 0.50
-        let alphaBoost: Float = 0.50
+        let alphaISO: Float = 0.60
+        let alphaShutter: Double = 0.50
+        let alphaFilter: Double = 0.55
+        let alphaBoost: Float = 0.65
 
         DispatchQueue.main.async {
             self.isSystemTransitioning = true
@@ -742,7 +702,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * alphaBoost
             self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * alphaFilter
             if self.autoStealthDim {
-                self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.35
+                self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.45
             }
             self.isSystemTransitioning = false
         }
@@ -874,9 +834,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
-        if digitalBoost > 0.03, let filter = exposureFilter {
+        if digitalBoost > 0.02, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * 1.15, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
