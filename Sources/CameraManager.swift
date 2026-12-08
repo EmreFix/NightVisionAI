@@ -230,7 +230,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             autoTorchEnabled = defaults.bool(forKey: PrefKeys.autoTorch)
         }
         if defaults.object(forKey: PrefKeys.stealthDim) != nil {
-            stealthDim = min(1.0, max(0.0, defaults.double(forKey: PrefKeys.stealthDim)))
+            stealthDim = min(0.88, max(0.0, defaults.double(forKey: PrefKeys.stealthDim)))
         }
         if defaults.object(forKey: PrefKeys.autoStealth) != nil {
             autoStealthDim = defaults.bool(forKey: PrefKeys.autoStealth)
@@ -574,28 +574,26 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func runSmartSceneAnalysis(on rawImage: CIImage) {
         let now = CACurrentMediaTime()
         let activeMode = effectiveMode()
-        let interval = (activeMode == .eco) ? 0.14 : 0.06
+        let interval = (activeMode == .eco) ? 0.15 : 0.08
         guard autoExposure, now - lastAutoSyncTime >= interval else { return }
         lastAutoSyncTime = now
 
         let avgLuma = measureLuma(filter: areaAvgFilter, image: rawImage)
         let maxLuma = measureLuma(filter: areaMaxFilter, image: rawImage)
-        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.82) / 0.18))
+        let highlightRisk = max(0.0, min(1.0, (maxLuma - 0.72) / 0.28))
 
-        currentHighlightCompression = torchEnabled ? 0.42 : (0.78 - highlightRisk * 0.25)
+        currentHighlightCompression = torchEnabled ? 0.35 : (0.72 - highlightRisk * 0.32)
 
-        let targetLuma = 0.25
-        let safeLuma = max(avgLuma, 0.008)
-        let factor = min(2.8, max(0.38, targetLuma / safeLuma))
+        let targetLuma = 0.22
+        let safeLuma = max(avgLuma, 0.012)
+        let factor = min(2.0, max(0.45, targetLuma / safeLuma))
 
         let currentExposure = Double(iso) * shutterSpeed
         let desiredExposure = currentExposure * factor
 
-        let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.6 : 1.0
+        let lensApertureFactor: Double = (selectedLens == .ultraWide) ? 1.8 : 1.0
         let normalizedExposure = desiredExposure / lensApertureFactor
-        smoothedNormalizedExposure = smoothedNormalizedExposure * 0.60 + normalizedExposure * 0.40
-
-        // Otomatik filtre/lens geçişi kaldırıldı; seçili filtre ve lens sabit kalır.
+        smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
 
         let resolvedMode = effectiveMode()
 
@@ -645,7 +643,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
         }
 
-        if avgLuma >= 0.21 && avgLuma <= 0.26 {
+        if avgLuma >= 0.19 && avgLuma <= 0.26 {
             return
         }
 
@@ -671,28 +669,29 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let targetDenoise: Double
         let targetBoost: Float
 
-        if resolvedMode == .turbo60 && darknessScore < 0.20 {
+        if resolvedMode == .turbo60 && darknessScore < 0.30 {
             targetShadow = 0.0
             targetDenoise = 0.0
             targetBoost = 0.0
         } else {
-            let activeDark = max(0.0, min(1.0, (darknessScore - 0.05) / 0.95))
-            targetShadow = min(1.0, activeDark * 1.35)
-            targetDenoise = min(0.45, activeDark * 0.45)
+            let activeDark = max(0.0, min(1.0, (darknessScore - 0.15) / 0.85))
+            targetShadow = min(1.0, activeDark * 1.05)
+            // Temiz, parazitsiz görüntü için güçlü GPU denoise
+            targetDenoise = min(0.75, activeDark * 0.75)
 
-            // Karanlıkta daha güçlü ve erken devreye giren boost kazancı
-            let boostBase = max(0.0, min(1.0, (activeDark - 0.05) / 0.95))
-            let safeBoost = boostBase * (1.0 - highlightRisk * 0.15)
-            targetBoost = Float(min(3.2, safeBoost * 3.2))
+            // Dengeli, patlamayan boost
+            let boostBase = max(0.0, min(1.0, (activeDark - 0.30) / 0.70))
+            let safeBoost = boostBase * (1.0 - highlightRisk * 0.40)
+            targetBoost = Float(min(1.85, safeBoost * 1.85))
         }
 
-        // Otomatik Gizlilik: Karanlıkta %95 - %100 karartma seviyesine kadar çıkar
-        let targetStealth = max(0.0, min(1.0, max(0.0, (darknessScore - 0.10) / 0.90)))
+        // Otomatik Gizlilik: Maksimum %88
+        let targetStealth = max(0.0, min(0.88, max(0.0, (darknessScore - 0.15) / 0.85) * 0.88))
 
-        let alphaISO: Float = 0.60
-        let alphaShutter: Double = 0.50
-        let alphaFilter: Double = 0.55
-        let alphaBoost: Float = 0.65
+        let alphaISO: Float = 0.50
+        let alphaShutter: Double = 0.40
+        let alphaFilter: Double = 0.45
+        let alphaBoost: Float = 0.45
 
         DispatchQueue.main.async {
             self.isSystemTransitioning = true
@@ -702,7 +701,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * alphaBoost
             self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * alphaFilter
             if self.autoStealthDim {
-                self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.45
+                self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.35
             }
             self.isSystemTransitioning = false
         }
@@ -813,20 +812,23 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             image = compositeFusion(wideImage: image, ultraWideImage: uwImage)
         }
 
-        if denoiseStrength > 0.22, let filter = noiseFilter {
+        // 1. Güçlü GPU Gürültü Azaltma (Karıncalanmayı keser)
+        if denoiseStrength > 0.05, let filter = noiseFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(denoiseStrength * 0.06, forKey: "inputNoiseLevel")
-            filter.setValue(0.65, forKey: "inputSharpness")
+            filter.setValue(denoiseStrength * 0.10, forKey: "inputNoiseLevel")
+            filter.setValue(0.45, forKey: "inputSharpness")
             if let out = filter.outputImage { image = out }
         }
 
+        // 2. Gama Eğrisi
         if shadowLift > 0.25, let filter = gammaFilter {
-            let gammaPower = max(0.55, 1.0 - ((shadowLift - 0.25) * 0.55))
+            let gammaPower = max(0.58, 1.0 - ((shadowLift - 0.25) * 0.50))
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(gammaPower, forKey: "inputPower")
             if let out = filter.outputImage { image = out }
         }
 
+        // 3. Gölge Açma & Parlama Bastırma
         if shadowLift > 0.03 || torchEnabled || currentHighlightCompression < 0.70, let filter = shadowFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
             filter.setValue(shadowLift, forKey: "inputShadowAmount")
@@ -834,25 +836,29 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if let out = filter.outputImage { image = out }
         }
 
+        // 4. Dengeli Dijital Boost
         if digitalBoost > 0.02, let filter = exposureFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(digitalBoost * 1.15, forKey: kCIInputEVKey)
+            filter.setValue(digitalBoost * 0.75, forKey: kCIInputEVKey)
             if let out = filter.outputImage { image = out }
         }
 
+        // 5. Karanlıkta Kısılan Akıllı Keskinleştirme (Paraziti büyütmez)
         if let filter = sharpenFilter {
+            let adaptiveSharpness = max(0.18, 0.55 - (denoiseStrength * 0.50))
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(1.15, forKey: kCIInputRadiusKey)
-            filter.setValue(0.62, forKey: kCIInputIntensityKey)
+            filter.setValue(1.2, forKey: kCIInputRadiusKey)
+            filter.setValue(adaptiveSharpness, forKey: kCIInputIntensityKey)
             if let out = filter.outputImage { image = out }
         }
 
         runHumanDetection(on: image)
 
+        // 6. Temiz Siyah Tabanlı NVG Kontrast
         if let filter = contrastFilter {
             filter.setValue(image, forKey: kCIInputImageKey)
-            filter.setValue(selectedFilter == .normal ? 1.05 : 1.20, forKey: kCIInputContrastKey)
-            filter.setValue(selectedFilter == .normal ? 0.0 : -0.02, forKey: kCIInputBrightnessKey)
+            filter.setValue(selectedFilter == .normal ? 1.05 : 1.22, forKey: kCIInputContrastKey)
+            filter.setValue(selectedFilter == .normal ? 0.0 : -0.04, forKey: kCIInputBrightnessKey)
             if let out = filter.outputImage { image = out }
         }
 
