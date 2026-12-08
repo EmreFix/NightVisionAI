@@ -44,7 +44,6 @@ private enum PrefKeys {
     static let autoTorch = "nvg_auto_torch"
     static let stealthDim = "nvg_stealth_dim"
     static let autoStealth = "nvg_auto_stealth"
-    static let reticle = "nvg_show_reticle"
     static let iso = "nvg_iso"
     static let shutter = "nvg_shutter"
 }
@@ -56,6 +55,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var maxISO: Float = 2000
 
     private var isRestoringState = false
+    private var isSystemTransitioning = false
 
     @Published var iso: Float = 45 {
         didSet {
@@ -247,7 +247,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     func persistState() {
-        guard !isRestoringState else { return }
+        guard !isRestoringState && !isSystemTransitioning else { return }
         let defaults = UserDefaults.standard
         defaults.set(true, forKey: PrefKeys.initialized)
         defaults.set(selectedFilter.rawValue, forKey: PrefKeys.filter)
@@ -293,7 +293,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             preferredNightLens = lens
         }
         DispatchQueue.main.async {
+            if !userInitiated {
+                self.isSystemTransitioning = true
+            }
             self.selectedLens = lens
+            if !userInitiated {
+                self.isSystemTransitioning = false
+            }
         }
         setupCamera(lens: lens)
     }
@@ -592,16 +598,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let normalizedExposure = desiredExposure / lensApertureFactor
         smoothedNormalizedExposure = smoothedNormalizedExposure * 0.70 + normalizedExposure * 0.30
 
+        // OTO modunda Aydınlık (NORMAL + 0.5x + AF + 60FPS) <-> Karanlık (Fosfor + Gece Lensi + ∞ + GECE)
         if performanceMode == .auto && now - lastModeSwitchTime >= 1.8 {
             if smoothedNormalizedExposure < 0.008 && autoIsNightActive {
                 autoIsNightActive = false
                 lastModeSwitchTime = now
                 DispatchQueue.main.async {
+                    self.isSystemTransitioning = true
                     self.selectedFilter = .normal
                     self.infinityFocusLocked = false
                     if self.autoTorchEnabled && self.torchEnabled {
                         self.torchEnabled = false
                     }
+                    self.isSystemTransitioning = false
                 }
                 if selectedLens != .ultraWide {
                     switchLens(to: .ultraWide, userInitiated: false)
@@ -614,8 +623,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let nightFilter = preferredNightFilter
                 let targetNightLens = preferredNightLens
                 DispatchQueue.main.async {
+                    self.isSystemTransitioning = true
                     self.selectedFilter = nightFilter
                     self.infinityFocusLocked = true
+                    self.isSystemTransitioning = false
                 }
                 if selectedLens != targetNightLens {
                     switchLens(to: targetNightLens, userInitiated: false)
@@ -721,6 +732,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let alphaBoost: Float = 0.50
 
         DispatchQueue.main.async {
+            self.isSystemTransitioning = true
             self.iso = self.iso + (targetISO - self.iso) * alphaISO
             self.shutterSpeed = self.shutterSpeed + (targetShutter - self.shutterSpeed) * alphaShutter
             self.shadowLift = self.shadowLift + (targetShadow - self.shadowLift) * alphaFilter
@@ -729,6 +741,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if self.autoStealthDim {
                 self.stealthDim = self.stealthDim + (targetStealth - self.stealthDim) * 0.35
             }
+            self.isSystemTransitioning = false
         }
     }
 
