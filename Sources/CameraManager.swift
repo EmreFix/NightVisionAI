@@ -142,3 +142,160 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         )
         guard let avgFilter = CIFilter(name: "CIAreaAverage", parameters: [
             kCIInputImageKey: rawImage,
+            kCIInputExtentKey: extentVector
+        ]), let outputImage = avgFilter.outputImage else { return }
+
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        ciContext.render(
+            outputImage,
+            toBitmap: &bitmap,
+            rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: nil
+        )
+
+        let luma = (0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])) / 255.0
+
+        let targetISO: Float
+        let targetShutter: Double
+        let targetShadow: Double
+        let targetBoost: Float
+        let targetDenoise: Double
+
+        if luma < 0.08 {
+            targetISO = maxISO
+            targetShutter = 1.0 / 12.0
+            targetShadow = 0.95
+            targetBoost = 1.4
+            targetDenoise = 0.65
+        } else if luma < 0.22 {
+            targetISO = minISO + (maxISO - minISO) * 0.75
+            targetShutter = 1.0 / 24.0
+            targetShadow = 0.70
+            targetBoost = 0.6
+            targetDenoise = 0.45
+        } else if luma < 0.45 {
+            targetISO = minISO + (maxISO - minISO) * 0.35
+            targetShutter = 1.0 / 40.0
+            targetShadow = 0.35
+            targetBoost = 0.15
+            targetDenoise = 0.25
+        } else {
+            targetISO = minISO + (maxISO - minISO) * 0.10
+            targetShutter = 1.0 / 60.0
+            targetShadow = 0.10
+            targetBoost = 0.0
+            targetDenoise = 0.10
+        }
+
+        let smooth: Double = 0.35
+        let smoothF: Float = 0.35
+
+        DispatchQueue.main.async {
+            self.iso = self.iso + (targetISO - self.iso) * smoothF
+            self.shutterSpeed = self.shutterSpeed + (targetShutter - self.shutterSpeed) * smooth
+            self.shadowLift = self.shadowLift + (targetShadow - self.shadowLift) * smooth
+            self.digitalBoost = self.digitalBoost + (targetBoost - self.digitalBoost) * smoothF
+            self.denoiseStrength = self.denoiseStrength + (targetDenoise - self.denoiseStrength) * smooth
+        }
+    }
+
+    private func runHumanDetection(on pixelBuffer: CVPixelBuffer) {
+        guard enableVisionAI else {
+            if !detectedHumans.isEmpty {
+                DispatchQueue.main.async { self.detectedHumans = [] }
+            }
+            return
+        }
+        guard !isProcessingVision else { return }
+        isProcessingVision = true
+
+        visionQueue.async {
+            defer { self.isProcessingVision = false }
+            let request = VNDetectHumanRectanglesRequest()
+            request.upperBodyOnly = false
+
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            do {
+                try handler.perform([request])
+                let boxes = (request.results ?? []).map { $0.boundingBox }
+                DispatchQueue.main.async {
+                    self.detectedHumans = boxes
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.detectedHumans = []
+                }
+            }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // 1. Arka planda Apple Vision İnsan Tespiti
+        runHumanDetection(on: pixelBuffer)
+
+        var image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent
+
+        // 2. Ortama Göre Otomatik Senkronizasyon
+        runAutoSync(on: image)
+
+        // 3. Hareket Bulanıklığı Yapmayan Tek Kare Denoise
+        if denoiseStrength > 0.05, let noiseFilter = CIFilter(name: "CINoiseReduction") {
+            noiseFilter.setValue(image, forKey: kCIInputImageKey)
+            noiseFilter.setValue(denoiseStrength * 0.08, forKey: "inputNoiseLevel")
+            noiseFilter.setValue(0.45, forKey: "inputSharpness")
+            if let out = noiseFilter.outputImage { image = out }
+        }
+
+        // 4. Akıllı Gölge Açma
+        if shadowLift > 0.05, let shadowFilter = CIFilter(name: "CIHighlightShadowAdjust") {
+            shadowFilter.setValue(image, forKey: kCIInputImageKey)
+            shadowFilter.setValue(shadowLift, forKey: "inputShadowAmount")
+            shadowFilter.setValue(0.85, forKey: "inputHighlightAmount")
+            if let out = shadowFilter.outputImage { image = out }
+        }
+
+        // 5. Ekstra Dijital Işık Artırma (EV Boost)
+        if digitalBoost > 0.05, let exposureFilter = CIFilter(name: "CIExposureAdjust") {
+            exposureFilter.setValue(image, forKey: kCIInputImageKey)
+            exposureFilter.setValue(digitalBoost, forKey: kCIInputEVKey)
+            if let out = exposureFilter.outputImage { image = out }
+        }
+
+        // 6. Kontrast Artırma
+        if let contrastFilter = CIFilter(name: "CIColorControls") {
+            contrastFilter.setValue(image, forKey: kCIInputImageKey)
+            contrastFilter.setValue(1.15, forKey: kCIInputContrastKey)
+            if let out = contrastFilter.outputImage { image = out }
+        }
+
+        // 7. Gece Görüş Renk Filtresi
+        if selectedFilter != .normal, let monoFilter = CIFilter(name: "CIColorMonochrome") {
+            let color: CIColor
+            switch selectedFilter {
+            case .green:
+                color = CIColor(red: 0.15, green: 1.0, blue: 0.25)
+            case .whitePhosphor:
+                color = CIColor(red: 0.72, green: 0.90, blue: 1.0)
+            case .red:
+                color = CIColor(red: 1.0, green: 0.08, blue: 0.08)
+            case .normal:
+                color = CIColor.white
+            }
+            monoFilter.setValue(image, forKey: kCIInputImageKey)
+            monoFilter.setValue(color, forKey: kCIInputColorKey)
+            monoFilter.setValue(1.0, forKey: kCIInputIntensityKey)
+            if let out = monoFilter.outputImage { image = out }
+        }
+
+        if let cgImage = ciContext.createCGImage(image, from: extent) {
+            DispatchQueue.main.async {
+                self.currentFrame = cgImage
+            }
+        }
+    }
+}
